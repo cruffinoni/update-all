@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Keep Hermes updates and dependency repairs running as the installation owner to avoid root-owned files in the user-owned installation.
+
 ## [3.0.0] - 2026-10-14
 
 ### Added

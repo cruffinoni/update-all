@@ -2,6 +2,7 @@ package updater
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -32,4 +33,22 @@ func TestBrewCommands(t *testing.T) {
 	if len(commands) < 5 || commands[0] != "brew update" || commands[len(commands)-1] != "brew doctor || true" {
 		t.Fatalf("unexpected brew commands: %v", commands)
 	}
+}
+
+func TestHermesUpdaterRunsWithoutSudo(t *testing.T) {
+	for _, item := range All() {
+		if item.Label != "HERMES" {
+			continue
+		}
+		if item.NeedsSudo {
+			t.Fatal("Hermes updater must not request sudo")
+		}
+		for _, command := range item.Commands {
+			if strings.Contains(command, "sudo") {
+				t.Fatalf("Hermes command must not use sudo: %q", command)
+			}
+		}
+		return
+	}
+	t.Fatal("Hermes updater not found")
 }

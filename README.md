@@ -75,6 +75,8 @@ Each updater runs only when its tool is available.
 | `CLAUDE` | Claude CLI | `claude update` |
 | `OMZ` | Oh My Zsh | Run Oh My Zsh's upgrade script, falling back to `git pull --rebase --autostash` |
 
+Hermes updates and dependency repairs run as the installation owner. The updater does not use `sudo` for Hermes commands, avoiding root-owned files that can prevent the unprivileged gateway from starting. Elevated privileges are reserved for system-level updater operations.
+
 With `--os`, macOS runs `sudo softwareupdate -l` and `sudo softwareupdate -ia --verbose`. Linux runs `sudo apt full-upgrade -y` and `sudo apt autoremove -y`.
 
 ## Development
