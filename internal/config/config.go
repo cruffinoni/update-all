@@ -12,10 +12,11 @@ import (
 // Options is the resolved command configuration. Values can come from flags,
 // UPDATE_ALL_* environment variables, or the defaults below, in that order.
 type Options struct {
-	OS   bool
-	Jobs int
-	Only string
-	Skip string
+	OS    bool
+	Jobs  int
+	Only  string
+	Skip  string
+	Plain bool
 }
 
 // NewViper binds the command flags and UPDATE_ALL_* environment variables.
@@ -33,6 +34,6 @@ func NewViper(cmd *cobra.Command) *viper.Viper {
 func Load(v *viper.Viper) Options {
 	return Options{
 		OS: v.GetBool("os"), Jobs: v.GetInt("jobs"), Only: v.GetString("only"),
-		Skip: v.GetString("skip"),
+		Skip: v.GetString("skip"), Plain: v.GetBool("plain"),
 	}
 }

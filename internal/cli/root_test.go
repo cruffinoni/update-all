@@ -22,7 +22,7 @@ func TestVersionAndHelp(t *testing.T) {
 		if args[0] == "--version" && !strings.Contains(out.String(), "update-all 9.8.7") {
 			t.Fatalf("version output=%q", out.String())
 		}
-		if args[0] == "--help" && (!strings.Contains(out.String(), "update") || !strings.Contains(out.String(), "--jobs") || !strings.Contains(out.String(), "completion") || !strings.Contains(out.String(), "help")) {
+		if args[0] == "--help" && (!strings.Contains(out.String(), "update") || !strings.Contains(out.String(), "--jobs") || !strings.Contains(out.String(), "--plain") || !strings.Contains(out.String(), "completion") || !strings.Contains(out.String(), "help")) {
 			t.Fatalf("help output missing commands or flags: %q", out.String())
 		}
 	}

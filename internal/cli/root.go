@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"runtime"
 	"strings"
 	"syscall"
@@ -13,11 +14,13 @@ import (
 
 	"github.com/cruffinoni/update-all/internal/agent"
 	"github.com/cruffinoni/update-all/internal/config"
+	"github.com/cruffinoni/update-all/internal/dashboard"
 	"github.com/cruffinoni/update-all/internal/runner"
 	"github.com/cruffinoni/update-all/internal/selfupdate"
 	"github.com/cruffinoni/update-all/internal/updater"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"golang.org/x/sync/errgroup"
 )
 
 type exitError struct{ code int }
@@ -56,9 +59,35 @@ func filter(all []updater.Updater, options config.Options) []updater.Updater {
 	return out
 }
 
+// interruptContext cancels ctx on the first interrupt and restores the cursor
+// before a second interrupt terminates the process.
+func interruptContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt)
+	var group errgroup.Group
+	group.Go(func() error {
+		select {
+		case <-ctx.Done():
+			signal.Stop(signals)
+			return nil
+		case <-signals:
+		}
+		cancel()
+		<-signals
+		fmt.Fprint(os.Stdout, "\x1b[?25h\n")
+		os.Exit(130)
+		return nil
+	})
+	return ctx, cancel
+}
+
 // run executes the selected updaters and prints the failure, summary, and
 // version reports.
 func run(ctx context.Context, options config.Options, version string) error {
+	ctx, cancel := interruptContext(ctx)
+	defer cancel()
+
 	if runner.IsTerminal() && os.Getenv(selfupdate.SkipEnv) == "" {
 		if update, declined := selfupdate.AskUpdate(ctx, version); update {
 			if err := selfupdate.Update(ctx); err == nil {
@@ -77,34 +106,34 @@ func run(ctx context.Context, options config.Options, version string) error {
 			fmt.Println("Run 'update-all update' to update later.")
 		}
 	}
-	jobs := options.Jobs
-	if jobs <= 0 {
-		jobs = runtime.NumCPU()
-		if jobs > 6 {
-			jobs = 6
+	if ctx.Err() != nil {
+		fmt.Println("Run cancelled.")
+		return &exitError{code: 130}
+	}
+	workers := options.Jobs
+	if workers <= 0 {
+		workers = runtime.NumCPU()
+		if workers > 6 {
+			workers = 6
 		}
-		if jobs < 1 {
-			jobs = 4
+		if workers < 1 {
+			workers = 4
 		}
 	}
-	fmt.Printf("update-all  ·  %d workers", jobs)
-	if options.OS {
-		fmt.Print("  ·  os on")
-	}
-	fmt.Println()
-	fmt.Println()
-	started := time.Now()
 	all := updater.All()
 	selected := filter(all, options)
 	var sequential, parallel []updater.Updater
 	needsSudo := false
 	for _, u := range selected {
+		if !u.Check() {
+			continue
+		}
 		if u.Sequential {
 			sequential = append(sequential, u)
 		} else {
 			parallel = append(parallel, u)
 		}
-		if u.NeedsSudo && u.Check() {
+		if u.NeedsSudo {
 			needsSudo = true
 		}
 	}
@@ -121,27 +150,109 @@ func run(ctx context.Context, options config.Options, version string) error {
 			needsSudo = true
 		}
 	}
-	broker := &runner.Broker{}
+	var dash *dashboard.Dashboard
+	var sink runner.Sink
+	if !options.Plain && dashboard.Supported() {
+		specs := make([]dashboard.JobSpec, 0, len(sequential)+len(parallel)+1)
+		for _, u := range sequential {
+			specs = append(specs, dashboard.JobSpec{Label: u.Label, Description: u.Description})
+		}
+		for _, u := range parallel {
+			specs = append(specs, dashboard.JobSpec{Label: u.Label, Description: u.Description})
+		}
+		if osUpdater != nil {
+			specs = append(specs, dashboard.JobSpec{Label: osUpdater.Label, Description: osUpdater.Description})
+		}
+		dash = dashboard.New(specs, dashboard.Options{Out: os.Stdout, Color: dashboard.ColorEnabled(), Workers: workers, OS: options.OS, Sudo: needsSudo})
+		dash.Start()
+		defer dash.Stop()
+		sink = dash
+	} else {
+		plain := runner.NewPlainSink(os.Stdout)
+		parallelLabels := make([]string, 0, len(parallel))
+		for _, u := range parallel {
+			parallelLabels = append(parallelLabels, u.Label)
+		}
+		plain.SetParallel(parallelLabels)
+		sink = plain
+		fmt.Printf("update-all  ·  %d workers", workers)
+		if options.OS {
+			fmt.Print("  ·  os on")
+		}
+		fmt.Println()
+		fmt.Println()
+	}
+	broker := runner.NewBroker(func(reason string) (string, error) {
+		if dash != nil {
+			dash.Pause()
+		}
+		defer func() {
+			if dash != nil {
+				dash.Resume()
+			}
+		}()
+		fmt.Fprintln(os.Stderr, "sudo password required")
+		if reason != "" {
+			fmt.Fprintln(os.Stderr, reason)
+		}
+		return runner.ReadPassword(ctx, "  sudo password: ")
+	})
+	started := time.Now()
 	if needsSudo {
-		fmt.Println("⚠ sudo required — enter your password once:")
-		if err := runner.VerifySudo(broker, func(line string) { fmt.Println("  " + line) }); err != nil {
+		if dash == nil {
+			fmt.Println("⚠ sudo required — enter your password once:")
+		}
+		if err := runner.VerifySudoContext(ctx, broker, sink); err != nil {
+			if dash != nil {
+				dash.Stop()
+			}
+			if errors.Is(err, context.Canceled) {
+				fmt.Println("Run cancelled.")
+				return &exitError{code: 130}
+			}
 			return fmt.Errorf("sudo authentication failed — aborting before running any updaters: %w", err)
 		}
+		if dash != nil {
+			dash.SetSudo(true)
+		}
 	}
-	seqResults := runner.RunSequential(sequential, broker, func(s string) { fmt.Println(s) })
-	parResults := runner.RunParallel(parallel, jobs, broker)
+	seqResults := runner.RunSequentialContext(ctx, sequential, broker, sink)
+	var parResults []runner.Result
+	if ctx.Err() == nil {
+		parResults = runner.RunParallelContext(ctx, parallel, workers, broker, sink)
+	}
 	var osResults []runner.Result
-	if osUpdater != nil {
-		osResults = runner.RunSequential([]updater.Updater{*osUpdater}, broker, func(s string) { fmt.Println(s) })
+	if osUpdater != nil && ctx.Err() == nil {
+		osResults = runner.RunSequentialContext(ctx, []updater.Updater{*osUpdater}, broker, sink)
 	}
 	results := append(append(seqResults, parResults...), osResults...)
+	cancelled := ctx.Err() != nil
+	for _, result := range results {
+		if result.Cancelled {
+			cancelled = true
+		}
+	}
+	if dash != nil {
+		dash.Finish(cancelled)
+		dash.Stop()
+	}
 	runner.PrintFailures(results)
 	_, fail := runner.ResultsSummary(results)
 	elapsed := time.Since(started)
-	runner.PrintSummary(results, elapsed)
+	if len(results) > 0 {
+		runner.PrintSummary(results, elapsed)
+	}
+	if cancelled {
+		fmt.Println("Run cancelled.")
+		return &exitError{code: 130}
+	}
 	fmt.Println()
 	fmt.Println("Versions")
-	runner.PrintVersions(func(s string) { fmt.Println(s) })
+	runner.PrintVersionsContext(ctx, func(s string) { fmt.Println(s) })
+	if ctx.Err() != nil {
+		fmt.Println("Run cancelled.")
+		return &exitError{code: 130}
+	}
 	if fail > 0 {
 		return &exitError{code: 1}
 	}
@@ -185,6 +296,7 @@ func NewRoot(version string) *cobra.Command {
 	root.Flags().Int("jobs", 0, "Maximum number of parallel workers")
 	root.Flags().String("only", "", "Run only these comma-separated updater labels")
 	root.Flags().String("skip", "", "Skip these comma-separated updater labels")
+	root.Flags().Bool("plain", false, "Disable the inline progress dashboard")
 	root.Flags().BoolVar(&uninstallAgent, "uninstall-agent", false, "Remove a previously installed scheduler")
 	v = config.NewViper(root)
 	root.AddCommand(newUpdateCommand())
@@ -195,6 +307,9 @@ func NewRoot(version string) *cobra.Command {
 func ExitCode(err error) int {
 	if exit, ok := errors.AsType[*exitError](err); ok {
 		return exit.code
+	}
+	if errors.Is(err, context.Canceled) {
+		return 130
 	}
 	if err != nil {
 		return 1

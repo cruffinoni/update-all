@@ -28,3 +28,26 @@ func TestEnvironmentProvidesDefault(t *testing.T) {
 		t.Fatalf("skip = %q, want APT,SNAP", got.Skip)
 	}
 }
+
+func TestPlainEnvironment(t *testing.T) {
+	t.Setenv("UPDATE_ALL_PLAIN", "true")
+	cmd := &cobra.Command{}
+	cmd.Flags().Bool("plain", false, "")
+	got := Load(NewViper(cmd))
+	if !got.Plain {
+		t.Fatal("plain = false, want environment value true")
+	}
+}
+
+func TestPlainFlagOverridesEnvironment(t *testing.T) {
+	t.Setenv("UPDATE_ALL_PLAIN", "true")
+	cmd := &cobra.Command{}
+	cmd.Flags().Bool("plain", false, "")
+	if err := cmd.Flags().Set("plain", "false"); err != nil {
+		t.Fatal(err)
+	}
+	got := Load(NewViper(cmd))
+	if got.Plain {
+		t.Fatal("plain = true, want explicit flag false")
+	}
+}
