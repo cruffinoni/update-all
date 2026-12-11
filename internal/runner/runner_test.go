@@ -1,13 +1,17 @@
 package runner
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cruffinoni/update-all/internal/updater"
+	"golang.org/x/sync/errgroup"
 )
 
 func TestExecuteCapturesCommandOutputAndExitCode(t *testing.T) {
@@ -179,5 +183,68 @@ func TestVerifySudoWithFakeSudo(t *testing.T) {
 				t.Fatalf("VerifySudo() = %v, want error containing %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestExecuteContextPreCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	u := updater.Updater{Label: "TEST", Commands: []string{"printf 'should not run\\n'"}}
+	got := ExecuteContext(ctx, u, &Broker{}, nil)
+	if !got.Cancelled || got.ExitCode != 130 {
+		t.Fatalf("result = %+v, want cancelled exit 130", got)
+	}
+	if got.Output != "" {
+		t.Fatalf("cancelled run executed a command: %q", got.Output)
+	}
+}
+
+func TestExecuteContextCancelsRunningCommand(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	ready := make(chan struct{})
+	var once sync.Once
+	sink := SinkFunc(func(event Event) {
+		if event.Kind == EventLine && strings.Contains(event.Text, "ready") {
+			once.Do(func() { close(ready) })
+		}
+	})
+	u := updater.Updater{Label: "SLOW", Commands: []string{"printf 'ready\\n'; sleep 30"}}
+	var result Result
+	var group errgroup.Group
+	group.Go(func() error {
+		result = ExecuteContext(ctx, u, &Broker{}, sink)
+		return nil
+	})
+	select {
+	case <-ready:
+	case <-t.Context().Done():
+		t.Fatal("timed out waiting for command output")
+	}
+	cancel()
+	_ = group.Wait()
+	if !result.Cancelled || result.ExitCode != 130 {
+		t.Fatalf("result = %+v, want cancelled exit 130", result)
+	}
+}
+
+func TestPlainSinkPrefixesParallelJobs(t *testing.T) {
+	var out bytes.Buffer
+	sink := NewPlainSink(&out)
+	sink.SetParallel([]string{"NPM"})
+	sink.Observe(Event{Kind: EventCommand, Label: "NPM", Text: "npm update -g"})
+	sink.Observe(Event{Kind: EventLine, Label: "NPM", Text: "changed 3"})
+	sink.Observe(Event{Kind: EventLine, Label: "BREW", Text: "brew done"})
+	want := "[NPM] $ npm update -g\n[NPM] changed 3\nbrew done\n"
+	if got := out.String(); got != want {
+		t.Fatalf("plain output = %q, want %q", got, want)
+	}
+}
+
+func TestVersionLineTimesOut(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	line, timedOut, err := versionLine(ctx, updater.Spec{Executable: "bash", VersionArgs: []string{"-c", "sleep 5"}})
+	if !timedOut || line != "" || err == nil {
+		t.Fatalf("versionLine() = %q, timedOut=%v, err=%v", line, timedOut, err)
 	}
 }

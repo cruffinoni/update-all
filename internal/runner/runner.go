@@ -5,6 +5,7 @@ package runner
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/creack/pty"
@@ -33,7 +35,90 @@ type Result struct {
 	Succeeded   bool
 	Description string
 	ErrorLines  int
+	Cancelled   bool
 }
+
+// Note summarizes a result in one line for reports.
+func (r Result) Note() string {
+	if r.Output == "" {
+		return "—"
+	}
+	patterns := map[string]*regexp.Regexp{"BREW": regexp.MustCompile(`Upgrading (\d+) (formulae?|casks?)`), "APT": regexp.MustCompile(`(\d+) upgraded`), "NPM": regexp.MustCompile(`changed (\d+) packages?`), "PNPM": regexp.MustCompile(`(\d+) packages? updated`)}
+	if re := patterns[r.Label]; re != nil {
+		matches := re.FindAllStringSubmatch(r.Output, -1)
+		if len(matches) > 0 {
+			if r.Label == "BREW" {
+				parts := make([]string, 0, len(matches))
+				for _, match := range matches {
+					parts = append(parts, match[1]+" "+match[2])
+				}
+				return strings.Join(parts, ", ")
+			}
+			if r.Label == "NPM" {
+				return matches[0][1] + " packages changed"
+			}
+			return matches[0][1] + " upgraded"
+		}
+		if r.Label == "BREW" || r.Label == "APT" {
+			return "no upgrades"
+		}
+		return "no changes"
+	}
+	if !r.Succeeded {
+		for _, line := range strings.Split(r.Output, "\n") {
+			if strings.Contains(strings.ToLower(line), "error:") {
+				return strings.TrimSpace(line)
+			}
+		}
+	}
+	lines := 0
+	for _, line := range strings.Split(r.Output, "\n") {
+		if strings.TrimSpace(line) != "" {
+			lines++
+		}
+	}
+	if lines == 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%d lines", lines)
+}
+
+// EventKind identifies a runner event consumed by a Sink.
+type EventKind uint8
+
+const (
+	// EventStart marks the beginning of an updater run.
+	EventStart EventKind = iota
+	// EventCommand announces the shell command that is about to run.
+	EventCommand
+	// EventLine carries one line of updater output.
+	EventLine
+	// EventProcess carries the PID of the running command.
+	EventProcess
+	// EventDone marks the end of an updater run.
+	EventDone
+)
+
+// Event is one progress event emitted by the runner.
+type Event struct {
+	Kind   EventKind
+	Label  string
+	Text   string
+	PID    int
+	Result *Result
+}
+
+// Sink consumes runner events. Implementations must be safe for concurrent
+// use because parallel updaters emit events from multiple workers.
+type Sink interface {
+	Observe(Event)
+}
+
+// SinkFunc adapts a function to the Sink interface.
+type SinkFunc func(Event)
+
+// Observe calls f with event.
+func (f SinkFunc) Observe(event Event) { f(event) }
 
 // Broker caches a sudo password and requests a fresh one when sudo rejects the
 // credential. Tests can supply prompt to replace the terminal reader.
@@ -41,6 +126,11 @@ type Broker struct {
 	mu       sync.Mutex
 	password string
 	prompt   func(reason string) (string, error)
+}
+
+// NewBroker builds a broker that uses prompt to obtain sudo passwords.
+func NewBroker(prompt func(reason string) (string, error)) *Broker {
+	return &Broker{prompt: prompt}
 }
 
 // get returns the cached password, prompting when none is cached or when
@@ -86,6 +176,47 @@ func (b *Broker) cached() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.password
+}
+
+type passwordResult struct {
+	value string
+	err   error
+}
+
+// ReadPassword reads a password from the controlling terminal, returning
+// context.Canceled when ctx is cancelled before the user finishes typing.
+func ReadPassword(ctx context.Context, prompt string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return "", fmt.Errorf("open controlling terminal: %w", err)
+	}
+	defer tty.Close()
+	state, stateErr := term.GetState(int(tty.Fd()))
+	fmt.Fprint(tty, prompt)
+	results := make(chan passwordResult, 1)
+	var group errgroup.Group
+	group.Go(func() error {
+		value, readErr := term.ReadPassword(int(tty.Fd()))
+		results <- passwordResult{value: string(value), err: readErr}
+		return nil
+	})
+	select {
+	case <-ctx.Done():
+		if stateErr == nil {
+			_ = term.Restore(int(tty.Fd()), state)
+		}
+		return "", ctx.Err()
+	case result := <-results:
+		_ = group.Wait()
+		fmt.Fprintln(tty)
+		if result.err != nil {
+			return "", result.err
+		}
+		return result.value, nil
+	}
 }
 
 var (
@@ -137,20 +268,75 @@ func lastLines(s string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
-// runCommand executes one shell command, streaming output through emit and
+// emitLine forwards one sanitized output line to sink.
+func emitLine(sink Sink, label, text string) {
+	if sink == nil {
+		return
+	}
+	sink.Observe(Event{Kind: EventLine, Label: label, Text: text})
+}
+
+// cancelProcessGroup asks the command group to stop, escalating to SIGKILL
+// after two seconds unless done closes first.
+func cancelProcessGroup(pid int, done <-chan struct{}) {
+	if pid <= 0 {
+		return
+	}
+	_ = syscall.Kill(-pid, syscall.SIGINT)
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	case <-done:
+	}
+}
+
+// runCommand executes one shell command, streaming output through sink and
 // answering sudo or confirmation prompts when the updater requires it.
-func runCommand(cmdline string, u updater.Updater, broker *Broker, emit func(string)) (string, int) {
+func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *Broker, sink Sink) (string, int, bool) {
+	if err := ctx.Err(); err != nil {
+		return "", 130, true
+	}
 	var output strings.Builder
 	code := 0
 	interactive := u.NeedsSudo || u.AutoAnswer
 	command := exec.Command("bash", "-lc", cmdline)
 	if interactive {
 		command = exec.Command("bash", "-lc", "stty -echo 2>/dev/null; "+cmdline)
-		master, err := pty.Start(command)
+	} else {
+		command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
+	var (
+		master *os.File
+		stdout io.ReadCloser
+		err    error
+	)
+	if interactive {
+		master, err = pty.Start(command)
 		if err != nil {
-			return err.Error(), 1
+			return err.Error(), 1, false
 		}
 		defer master.Close()
+	} else {
+		stdout, err = command.StdoutPipe()
+		if err != nil {
+			return err.Error(), 1, false
+		}
+		command.Stderr = command.Stdout
+		if err := command.Start(); err != nil {
+			return err.Error(), 1, false
+		}
+	}
+	if sink != nil {
+		sink.Observe(Event{Kind: EventProcess, Label: u.Label, PID: command.Process.Pid})
+	}
+	doneCtx, doneCancel := context.WithCancel(context.Background())
+	stopCancel := context.AfterFunc(ctx, func() { cancelProcessGroup(command.Process.Pid, doneCtx.Done()) })
+	defer doneCancel()
+	defer stopCancel()
+
+	if interactive {
 		pending := ""
 		var all strings.Builder
 		answered := false
@@ -173,7 +359,7 @@ func runCommand(cmdline string, u updater.Updater, broker *Broker, emit func(str
 					if delim == '\r' && strings.HasPrefix(pending, "\n") {
 						pending = pending[1:]
 					}
-					emit(redact(line, broker))
+					emitLine(sink, u.Label, redact(line, broker))
 				}
 				clean := ansiRE.ReplaceAllString(pending, "")
 				if u.NeedsSudo && sudoPromptRE.MatchString(clean) && !answered {
@@ -181,13 +367,14 @@ func runCommand(cmdline string, u updater.Updater, broker *Broker, emit func(str
 					context := lastLines(all.String(), 2)
 					password, pwErr := broker.get(context, reprompt)
 					if pwErr != nil {
-						_ = command.Process.Kill()
-						return all.String() + pwErr.Error(), 1
+						_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+						_ = command.Wait()
+						return redact(all.String()+pwErr.Error(), broker), 1, false
 					}
 					_, _ = io.WriteString(master, password+"\n")
 					answered = true
 				} else if u.AutoAnswer && (askTokenRE.MatchString(clean) || questionRE.MatchString(clean)) && !answered {
-					emit(strings.TrimSpace(clean) + " [auto-answered: y]")
+					emitLine(sink, u.Label, strings.TrimSpace(clean)+" [auto-answered: y]")
 					_, _ = io.WriteString(master, "y\n")
 					answered = true
 				}
@@ -206,24 +393,16 @@ func runCommand(cmdline string, u updater.Updater, broker *Broker, emit func(str
 		}
 		output.WriteString(redact(all.String(), broker))
 		if pending != "" && strings.TrimSpace(pending) != "" {
-			emit(redact(strings.TrimRight(pending, "\r"), broker))
+			emitLine(sink, u.Label, redact(strings.TrimRight(pending, "\r"), broker))
 		}
 	} else {
-		stdout, err := command.StdoutPipe()
-		if err != nil {
-			return err.Error(), 1
-		}
-		command.Stderr = command.Stdout
-		if err := command.Start(); err != nil {
-			return err.Error(), 1
-		}
 		var all strings.Builder
 		scanner := bufio.NewScanner(stdout)
 		scanner.Buffer(make([]byte, 4096), 2*1024*1024)
 		for scanner.Scan() {
 			line := scanner.Text()
 			all.WriteString(line + "\n")
-			emit(line)
+			emitLine(sink, u.Label, line)
 		}
 		waitErr := command.Wait()
 		if waitErr != nil {
@@ -235,97 +414,198 @@ func runCommand(cmdline string, u updater.Updater, broker *Broker, emit func(str
 		}
 		output.WriteString(all.String())
 	}
-	return output.String(), code
+	if ctx.Err() != nil {
+		return output.String(), 130, true
+	}
+	return output.String(), code, false
 }
 
-// Execute runs every command in u and returns the combined result.
-func Execute(u updater.Updater, broker *Broker, emit func(string)) Result {
+// ExecuteContext runs every command in u and returns the combined result.
+func ExecuteContext(ctx context.Context, u updater.Updater, broker *Broker, sink Sink) Result {
 	start := time.Now()
 	code := 0
+	cancelled := false
 	var full strings.Builder
+	if sink != nil {
+		sink.Observe(Event{Kind: EventStart, Label: u.Label})
+	}
 	for _, cmd := range u.Commands {
-		emit("$ " + cmd)
-		out, result := runCommand(cmd, u, broker, emit)
+		if ctx.Err() != nil {
+			cancelled = true
+			code = 130
+			break
+		}
+		if sink != nil {
+			sink.Observe(Event{Kind: EventCommand, Label: u.Label, Text: cmd})
+		}
+		out, result, wasCancelled := runCommand(ctx, cmd, u, broker, sink)
 		full.WriteString(out)
 		if code == 0 && result != 0 {
 			code = result
 		}
-	}
-	return Result{Label: u.Label, ExitCode: code, Output: full.String(), Duration: time.Since(start), Succeeded: code == 0, Description: u.Description, ErrorLines: u.ErrorLines}
-}
-
-// RunSequential executes available sequential updaters in catalog order.
-func RunSequential(updaters []updater.Updater, broker *Broker, emit func(string)) []Result {
-	var results []Result
-	for _, u := range updaters {
-		if !u.Check() {
-			continue
+		if wasCancelled {
+			cancelled = true
+			code = 130
+			break
 		}
-		results = append(results, Execute(u, broker, emit))
 	}
-	return results
+	res := Result{Label: u.Label, ExitCode: code, Output: full.String(), Duration: time.Since(start), Succeeded: code == 0 && !cancelled, Description: u.Description, ErrorLines: u.ErrorLines, Cancelled: cancelled}
+	if sink != nil {
+		sink.Observe(Event{Kind: EventDone, Label: u.Label, Result: &res})
+	}
+	return res
 }
 
-// RunParallel executes available parallel updaters with at most jobs workers.
-func RunParallel(updaters []updater.Updater, jobs int, broker *Broker) []Result {
+// Execute runs every command in u and forwards lines to emit.
+func Execute(u updater.Updater, broker *Broker, emit func(string)) Result {
+	return ExecuteContext(context.Background(), u, broker, SinkFunc(func(event Event) {
+		switch event.Kind {
+		case EventCommand:
+			emit("$ " + event.Text)
+		case EventLine:
+			emit(event.Text)
+		}
+	}))
+}
+
+// Active returns the updaters whose availability check passes.
+func Active(updaters []updater.Updater) []updater.Updater {
 	var active []updater.Updater
 	for _, u := range updaters {
 		if u.Check() {
 			active = append(active, u)
 		}
 	}
-	if len(active) == 0 {
+	return active
+}
+
+// RunSequentialContext executes active sequential updaters in order.
+func RunSequentialContext(ctx context.Context, updaters []updater.Updater, broker *Broker, sink Sink) []Result {
+	var results []Result
+	for _, u := range updaters {
+		if ctx.Err() != nil {
+			break
+		}
+		result := ExecuteContext(ctx, u, broker, sink)
+		results = append(results, result)
+		if result.Cancelled {
+			break
+		}
+	}
+	return results
+}
+
+// RunSequential executes available sequential updaters and forwards lines.
+func RunSequential(updaters []updater.Updater, broker *Broker, emit func(string)) []Result {
+	return RunSequentialContext(context.Background(), Active(updaters), broker, SinkFunc(func(event Event) {
+		switch event.Kind {
+		case EventCommand:
+			emit("$ " + event.Text)
+		case EventLine:
+			emit(event.Text)
+		}
+	}))
+}
+
+// RunParallelContext executes active parallel updaters with at most jobs
+// workers, stopping when ctx is cancelled.
+func RunParallelContext(ctx context.Context, updaters []updater.Updater, jobs int, broker *Broker, sink Sink) []Result {
+	if len(updaters) == 0 {
 		return nil
 	}
 	if jobs < 1 {
 		jobs = 1
 	}
-	if jobs > len(active) {
-		jobs = len(active)
+	if jobs > len(updaters) {
+		jobs = len(updaters)
 	}
-	results := make([]Result, len(active))
+	results := make([]Result, len(updaters))
+	started := make([]bool, len(updaters))
 	var (
-		next     atomic.Int64
-		outputMu sync.Mutex
-		group    errgroup.Group
+		next  atomic.Int64
+		group errgroup.Group
 	)
 	for range jobs {
 		group.Go(func() error {
 			for {
-				index := int(next.Add(1)) - 1
-				if index >= len(active) {
+				if ctx.Err() != nil {
 					return nil
 				}
-				u := active[index]
-				results[index] = Execute(u, broker, func(line string) {
-					outputMu.Lock()
-					fmt.Printf("[%s] %s\n", u.Label, line)
-					outputMu.Unlock()
-				})
+				index := int(next.Add(1)) - 1
+				if index >= len(updaters) {
+					return nil
+				}
+				started[index] = true
+				results[index] = ExecuteContext(ctx, updaters[index], broker, sink)
 			}
 		})
 	}
 	_ = group.Wait()
-	return results
+	var completed []Result
+	for index, result := range results {
+		if started[index] {
+			completed = append(completed, result)
+		}
+	}
+	return completed
 }
 
-// VerifySudo confirms that the broker can authenticate sudo before any
+// RunParallel executes available parallel updaters and prints prefixed lines.
+func RunParallel(updaters []updater.Updater, jobs int, broker *Broker) []Result {
+	active := Active(updaters)
+	sink := NewPlainSink(os.Stdout)
+	labels := make([]string, 0, len(active))
+	for _, u := range active {
+		labels = append(labels, u.Label)
+	}
+	sink.SetParallel(labels)
+	return RunParallelContext(context.Background(), active, jobs, broker, sink)
+}
+
+// VerifySudoContext confirms that the broker can authenticate sudo before any
 // updater starts.
-func VerifySudo(broker *Broker, emit func(string)) error {
+func VerifySudoContext(ctx context.Context, broker *Broker, sink Sink) error {
 	u := updater.Updater{Label: "SUDO", NeedsSudo: true, Commands: []string{"sudo -k -v"}}
 	for attempt := 0; attempt < 3; attempt++ {
-		result := Execute(u, broker, emit)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		result := ExecuteContext(ctx, u, broker, sink)
 		if result.Succeeded {
 			return nil
+		}
+		if result.Cancelled {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return context.Canceled
 		}
 		if rejectedRE.MatchString(result.Output) {
 			return fmt.Errorf("sudo rejected the password (exit %d)", result.ExitCode)
 		}
 		if attempt < 2 {
-			time.Sleep(500 * time.Millisecond)
+			timer := time.NewTimer(500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 	return errors.New("sudo credential verification failed")
+}
+
+// VerifySudo confirms sudo credentials and forwards output to emit.
+func VerifySudo(broker *Broker, emit func(string)) error {
+	return VerifySudoContext(context.Background(), broker, SinkFunc(func(event Event) {
+		switch event.Kind {
+		case EventCommand:
+			emit("$ " + event.Text)
+		case EventLine:
+			emit(event.Text)
+		}
+	}))
 }
 
 // ResultsSummary counts successful and failed results.
@@ -361,54 +641,6 @@ func PrintFailures(results []Result) {
 	}
 }
 
-// note summarizes a result in one line for the final table.
-func (r Result) note() string {
-	if r.Output == "" {
-		return "—"
-	}
-	patterns := map[string]*regexp.Regexp{"BREW": regexp.MustCompile(`Upgrading (\d+) (formulae?|casks?)`), "APT": regexp.MustCompile(`(\d+) upgraded`), "NPM": regexp.MustCompile(`changed (\d+) packages?`), "PNPM": regexp.MustCompile(`(\d+) packages? updated`)}
-	if re := patterns[r.Label]; re != nil {
-		matches := re.FindAllStringSubmatch(r.Output, -1)
-		if len(matches) > 0 {
-			if r.Label == "BREW" {
-				parts := make([]string, 0, len(matches))
-				for _, match := range matches {
-					parts = append(parts, match[1]+" "+match[2])
-				}
-				return strings.Join(parts, ", ")
-			}
-			if r.Label == "NPM" {
-				return matches[0][1] + " packages changed"
-			}
-			return matches[0][1] + " upgraded"
-		}
-		if r.Label == "BREW" {
-			return "no upgrades"
-		}
-		if r.Label == "APT" {
-			return "no upgrades"
-		}
-		return "no changes"
-	}
-	if !r.Succeeded {
-		for _, line := range strings.Split(r.Output, "\n") {
-			if strings.Contains(strings.ToLower(line), "error:") {
-				return strings.TrimSpace(line)
-			}
-		}
-	}
-	lines := 0
-	for _, line := range strings.Split(r.Output, "\n") {
-		if strings.TrimSpace(line) != "" {
-			lines++
-		}
-	}
-	if lines == 0 {
-		return "—"
-	}
-	return fmt.Sprintf("%d lines", lines)
-}
-
 // PrintSummary prints the per-tool and overall result table.
 func PrintSummary(results []Result, elapsed time.Duration) {
 	fmt.Println()
@@ -418,7 +650,7 @@ func PrintSummary(results []Result, elapsed time.Duration) {
 		if !result.Succeeded {
 			icon = "✗"
 		}
-		fmt.Printf("%-3s %-10s %9s  %s\n", icon, result.Label, fmtDuration(result.Duration), result.note())
+		fmt.Printf("%-3s %-10s %9s  %s\n", icon, result.Label, fmtDuration(result.Duration), result.Note())
 	}
 	ok, fail := ResultsSummary(results)
 	icon := "✓"
@@ -428,22 +660,52 @@ func PrintSummary(results []Result, elapsed time.Duration) {
 	fmt.Printf("%s  %d succeeded  ·  %d failed  ·  %s\n", icon, ok, fail, fmtDuration(elapsed))
 }
 
-// PrintVersions emits the detected tool versions through emit.
-func PrintVersions(emit func(string)) {
+// versionLine reads the first version line from spec, reporting whether the
+// five-second probe timed out.
+func versionLine(ctx context.Context, spec updater.Spec) (string, bool, error) {
+	toolCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := spec.VersionCommandContext(toolCtx)
+	cmd.Stderr = cmd.Stdout
+	output, err := cmd.Output()
+	if err != nil {
+		if errors.Is(toolCtx.Err(), context.DeadlineExceeded) {
+			return "", true, err
+		}
+		return "", false, err
+	}
+	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		return "", false, nil
+	}
+	return lines[0], false, nil
+}
+
+// PrintVersionsContext emits detected tool versions, skipping the report when
+// ctx is cancelled.
+func PrintVersionsContext(ctx context.Context, emit func(string)) {
 	for _, spec := range updater.VersionSpecs() {
+		if ctx.Err() != nil {
+			return
+		}
 		if !spec.Available() {
 			continue
 		}
-		cmd := spec.VersionCommand()
-		cmd.Stderr = cmd.Stdout
-		output, err := cmd.Output()
-		if err == nil {
-			lines := strings.Split(strings.TrimSpace(string(output)), "\n")
-			if len(lines) > 0 && lines[0] != "" {
-				emit(fmt.Sprintf("%-12s %s", spec.Executable, lines[0]))
-			}
+		line, timedOut, err := versionLine(ctx, spec)
+		if timedOut {
+			emit(fmt.Sprintf("⚠ %s --version timed out", spec.Executable))
+			continue
 		}
+		if err != nil || line == "" {
+			continue
+		}
+		emit(fmt.Sprintf("%-12s %s", spec.Executable, line))
 	}
+}
+
+// PrintVersions emits the detected tool versions through emit.
+func PrintVersions(emit func(string)) {
+	PrintVersionsContext(context.Background(), emit)
 }
 
 // SortByUpdaterOrder orders results to match the updater catalog.

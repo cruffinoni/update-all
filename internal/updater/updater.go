@@ -2,6 +2,7 @@
 package updater
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -142,13 +143,18 @@ func VersionSpecs() []Spec {
 	return []Spec{commandSpecs["brew"], {Executable: "node", VersionArgs: []string{"-v"}}, commandSpecs["npm"], commandSpecs["pnpm"], commandSpecs["yarn"], {Executable: "rustc", VersionArgs: []string{"-V"}}, {Executable: "go", VersionArgs: []string{"version"}}, {Executable: "python3", VersionArgs: []string{"--version"}}, commandSpecs["code"], commandSpecs["claude"]}
 }
 
-// VersionCommand builds the command that prints the spec's version.
-func (s Spec) VersionCommand() *exec.Cmd {
+// VersionCommandContext builds a cancellable version command.
+func (s Spec) VersionCommandContext(ctx context.Context) *exec.Cmd {
 	args := append([]string{s.Executable}, s.VersionArgs...)
 	if s.LoginShell {
-		return exec.Command("bash", "-lc", shellPrefix()+strings.Join(args, " "))
+		return exec.CommandContext(ctx, "bash", "-lc", shellPrefix()+strings.Join(args, " "))
 	}
-	return exec.Command(args[0], args[1:]...)
+	return exec.CommandContext(ctx, args[0], args[1:]...)
+}
+
+// VersionCommand builds the command that prints the spec's version.
+func (s Spec) VersionCommand() *exec.Cmd {
+	return s.VersionCommandContext(context.Background())
 }
 
 // String formats the updater as its label and description.
