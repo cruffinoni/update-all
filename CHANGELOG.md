@@ -2,12 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [3.0.1] - 2026-12-11
 
 ### Added
 - Inline progress dashboard with per-job status, elapsed time, PID, silence notices, and up to five recent output lines per running job.
 - `--plain` flag and `UPDATE_ALL_PLAIN` environment variable for line-oriented output.
 - End-to-end PTY smoke-test harness covering dashboard rendering, fallbacks, failures, cancellation, sudo prompts, and version timeouts.
+
+### Changed
+- Adopt goreleasekit v0.0.1 for the release workflow, installer, build metadata, and self-updates.
+- Publish `checksums.txt` and use it for install and update verification. The installer now supports `--version` and `--dir`; the old checksum filename and installer environment variables are no longer used.
+- Release builds are gated on a successful CI run for the tagged commit and snapshot smoke tests before publication.
 
 ### Fixed
 - Keep Hermes updates and dependency repairs running as the installation owner to avoid root-owned files in the user-owned installation.

@@ -7,10 +7,10 @@
 Install the latest GitHub Release binary:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/cruffinoni/update-all/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/cruffinoni/update-all/master/install.sh | sh
 ```
 
-The installer supports macOS and Linux on amd64 and arm64. Binaries and SHA-256 checksums are published on [GitHub Releases](https://github.com/cruffinoni/update-all/releases).
+The installer supports macOS and Linux on amd64 and arm64. It uses the shared [goreleasekit](https://github.com/cruffinoni/goreleasekit) installer contract: archives contain the `update-all` executable at the root and are verified against `checksums.txt`. Pass `--version VERSION` to install a specific release or `--dir DIR` to change the destination. Binaries and checksums are published on [GitHub Releases](https://github.com/cruffinoni/update-all/releases).
 
 Build from a checkout:
 
@@ -26,7 +26,7 @@ Run the built-in updater to fetch and verify the matching GitHub Release binary:
 update-all update
 ```
 
-In an interactive run, `update-all` asks before installing a newer release. Declining a version suppresses that prompt until a newer release is available. Use `update-all update` to update immediately.
+The updater uses the shared goreleasekit release contract and installs only a newer stable release over the running binary. In an interactive run, `update-all` asks before installing a newer release. Declining a version suppresses that prompt until a newer release is available. Use `update-all update` to update immediately. Development builds report `dev` and cannot self-update; install a released binary with the installer instead.
 
 ## Usage
 
@@ -94,3 +94,12 @@ go build ./cmd/update-all
 # End-to-end PTY smoke tests (Linux and macOS)
 go test -tags smoke -count=1 ./internal/smoke
 ```
+
+Releases are built by [goreleasekit](https://github.com/cruffinoni/goreleasekit) from `v*` tags. Validate the configuration and build a local snapshot with:
+
+```bash
+goreleaser check
+goreleaser release --snapshot --clean
+```
+
+The snapshot is written to the ignored `dist/` directory and contains Linux and macOS archives plus `checksums.txt`.
