@@ -4,8 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Inline progress dashboard with per-job status, elapsed time, PID, silence notices, and up to five recent output lines per running job.
+- `--plain` flag and `UPDATE_ALL_PLAIN` environment variable for line-oriented output.
+- End-to-end PTY smoke-test harness covering dashboard rendering, fallbacks, failures, cancellation, sudo prompts, and version timeouts.
+
 ### Fixed
 - Keep Hermes updates and dependency repairs running as the installation owner to avoid root-owned files in the user-owned installation.
+- Cancel running updates with Ctrl+C, stopping process groups and exiting with status 130.
+- Cap version probes at five seconds so the final report cannot hang.
 
 ## [3.0.0] - 2026-10-14
 

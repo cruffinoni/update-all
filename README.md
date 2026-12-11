@@ -36,6 +36,7 @@ update-all --os
 update-all --only BREW,NPM
 update-all --skip CLAUDE
 update-all --jobs 4
+update-all --plain
 update-all update
 ```
 
@@ -45,9 +46,12 @@ update-all update
 | `--only LABELS` | Run only the comma-separated updater labels. |
 | `--skip LABELS` | Skip the comma-separated updater labels. |
 | `--jobs N` | Set the maximum number of parallel workers. |
+| `--plain` | Disable the inline progress dashboard and use line output. |
 | `--uninstall-agent` | Remove a scheduler installed by an earlier version. |
 | `--version`, `-v` | Show the CLI version. |
 | `update` | Update `update-all` from GitHub Releases. |
+
+On an interactive terminal, `update-all` shows an inline progress dashboard with per-job status, elapsed time, and up to five recent output lines per running job. Use `--plain` or `UPDATE_ALL_PLAIN=1` to force line output; non-interactive output automatically stays line-oriented. Press Ctrl+C to cancel running updates; a second Ctrl+C exits immediately.
 
 Use `update-all --help` for help and `update-all completion` to generate shell completion scripts. Options can also be set with environment variables using the `UPDATE_ALL_` prefix, for example `UPDATE_ALL_JOBS=4`. Explicit command-line flags take precedence. There is no config file.
 
@@ -86,4 +90,7 @@ The CLI uses Cobra and Viper. The application is under `cmd/update-all` and resp
 ```bash
 go test ./...
 go build ./cmd/update-all
+
+# End-to-end PTY smoke tests (Linux and macOS)
+go test -tags smoke -count=1 ./internal/smoke
 ```
