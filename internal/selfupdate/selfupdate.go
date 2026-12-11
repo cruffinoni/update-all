@@ -1,9 +1,12 @@
+// Package selfupdate checks GitHub Releases and replaces the running binary
+// with a verified update.
 package selfupdate
 
 import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -21,14 +24,23 @@ import (
 	"golang.org/x/term"
 )
 
+// Repo is the GitHub repository that publishes update-all releases.
 const Repo = "cruffinoni/update-all"
+
+// DeclinedPath is the home-relative file that stores the last declined version.
 const DeclinedPath = ".cache/update-all/declined-version"
+
+// SkipEnv disables the interactive self-update prompt when set.
 const SkipEnv = "UPDATE_ALL_NO_SELF_UPDATE"
+
+// apiBaseURL is overridden by tests to point at a local server.
+var apiBaseURL = "https://api.github.com"
 
 type release struct {
 	TagName string  `json:"tag_name"`
 	Assets  []asset `json:"assets"`
 }
+
 type asset struct {
 	Name string `json:"name"`
 	URL  string `json:"browser_download_url"`
@@ -36,8 +48,12 @@ type asset struct {
 
 var httpClient = &http.Client{Timeout: 8 * time.Second}
 
-func Latest() (*release, error) {
-	req, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/"+Repo+"/releases/latest", nil)
+// Latest fetches the newest published GitHub release.
+func Latest(ctx context.Context) (*release, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBaseURL+"/repos/"+Repo+"/releases/latest", nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "update-all")
 	resp, err := httpClient.Do(req)
@@ -46,7 +62,7 @@ func Latest() (*release, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub returned %s", resp.Status)
+		return nil, fmt.Errorf("github returned %s", resp.Status)
 	}
 	var r release
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
@@ -55,7 +71,10 @@ func Latest() (*release, error) {
 	return &r, nil
 }
 
+// Version strips the leading v from a release tag.
 func Version(tag string) string { return strings.TrimPrefix(tag, "v") }
+
+// newer reports whether candidate is a higher semantic version than current.
 func newer(candidate, current string) bool {
 	parse := func(s string) ([]int, bool) {
 		parts := strings.Split(strings.TrimPrefix(s, "v"), ".")
@@ -95,7 +114,13 @@ func newer(candidate, current string) bool {
 	return false
 }
 
-func declinedPath() string { home, _ := os.UserHomeDir(); return filepath.Join(home, DeclinedPath) }
+// declinedPath returns the absolute path of the declined-version file.
+func declinedPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, DeclinedPath)
+}
+
+// declinedVersion returns the stored declined version, or an empty string.
 func declinedVersion() string {
 	data, err := os.ReadFile(declinedPath())
 	if err != nil {
@@ -103,6 +128,8 @@ func declinedVersion() string {
 	}
 	return strings.TrimSpace(string(data))
 }
+
+// markDeclined atomically records version as declined.
 func markDeclined(version string) error {
 	path := declinedPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -114,13 +141,23 @@ func markDeclined(version string) error {
 	}
 	return os.Rename(tmp, path)
 }
+
+// MarkDeclined records a version the user declined to install.
 func MarkDeclined(version string) error { return markDeclined(version) }
 
-func AskUpdate(current string) (bool, string) {
+// IsInteractive reports whether stdin and stdout are both terminals.
+func IsInteractive() bool {
+	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+}
+
+// AskUpdate checks GitHub for a newer release and prompts once per declined
+// version. It reports whether the user accepted and which version they
+// declined, if any.
+func AskUpdate(ctx context.Context, current string) (bool, string) {
 	if os.Getenv(SkipEnv) != "" || !IsInteractive() {
 		return false, ""
 	}
-	r, err := Latest()
+	r, err := Latest(ctx)
 	if err != nil {
 		return false, ""
 	}
@@ -145,17 +182,28 @@ func AskUpdate(current string) (bool, string) {
 	}
 	return false, latest
 }
-func IsInteractive() bool {
-	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+
+// download fetches url into memory, limiting the response size.
+func download(ctx context.Context, url string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "update-all")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("download failed: %s", resp.Status)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 128<<20))
 }
 
-func Update() error {
-	r, err := Latest()
-	if err != nil {
-		return fmt.Errorf("could not find latest GitHub release: %w", err)
-	}
-	archiveName := fmt.Sprintf("update-all_%s_%s_%s.tar.gz", Version(r.TagName), runtime.GOOS, runtime.GOARCH)
-	var archiveURL, checksumsURL string
+// selectAssets returns the archive and checksum URLs for the target platform.
+func selectAssets(r *release, goos, goarch string) (archiveURL, checksumsURL, archiveName string, err error) {
+	archiveName = fmt.Sprintf("update-all_%s_%s_%s.tar.gz", Version(r.TagName), goos, goarch)
 	for _, a := range r.Assets {
 		if a.Name == archiveName {
 			archiveURL = a.URL
@@ -165,20 +213,17 @@ func Update() error {
 		}
 	}
 	if archiveURL == "" || checksumsURL == "" {
-		return fmt.Errorf("release %s is missing an archive or checksum asset for %s/%s", r.TagName, runtime.GOOS, runtime.GOARCH)
+		return "", "", "", fmt.Errorf("release %s is missing an archive or checksum asset for %s/%s", r.TagName, goos, goarch)
 	}
-	archive, err := download(archiveURL)
-	if err != nil {
-		return err
-	}
-	checksums, err := download(checksumsURL)
-	if err != nil {
-		return err
-	}
+	return archiveURL, checksumsURL, archiveName, nil
+}
+
+// verifyChecksum compares the archive digest with the published checksum line.
+func verifyChecksum(archive, checksums []byte, name string) error {
 	expected := ""
 	for _, line := range strings.Split(string(checksums), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[1] == archiveName {
+		if len(fields) == 2 && fields[1] == name {
 			expected = fields[0]
 		}
 	}
@@ -189,26 +234,11 @@ func Update() error {
 	if hex.EncodeToString(sum[:]) != expected {
 		return errors.New("release archive checksum verification failed")
 	}
-	bin, err := extractBinary(archive)
-	if err != nil {
-		return err
-	}
-	return replaceExecutable(bin)
+	return nil
 }
 
-func download(url string) ([]byte, error) {
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
-	req.Header.Set("User-Agent", "update-all")
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("download failed: %s", resp.Status)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, 128<<20))
-}
+// extractBinary returns the update-all executable stored in the release tar
+// archive.
 func extractBinary(data []byte) ([]byte, error) {
 	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
@@ -230,6 +260,21 @@ func extractBinary(data []byte) ([]byte, error) {
 	}
 	return nil, errors.New("release archive does not contain update-all binary")
 }
+
+// replaceFile atomically writes data to path using mode.
+func replaceFile(path string, data []byte, mode os.FileMode) error {
+	tmp := path + ".new"
+	if err := os.WriteFile(tmp, data, mode); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// replaceExecutable installs data over the running executable.
 func replaceExecutable(data []byte) error {
 	path, err := os.Executable()
 	if err != nil {
@@ -243,13 +288,34 @@ func replaceExecutable(data []byte) error {
 	if info, e := os.Stat(path); e == nil {
 		mode = info.Mode().Perm()
 	}
-	tmp := path + ".new"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+	return replaceFile(path, data, mode)
+}
+
+// Update downloads, verifies, and installs the latest release over the running
+// executable.
+func Update(ctx context.Context) error {
+	r, err := Latest(ctx)
+	if err != nil {
+		return fmt.Errorf("could not find latest GitHub release: %w", err)
+	}
+	archiveURL, checksumsURL, archiveName, err := selectAssets(r, runtime.GOOS, runtime.GOARCH)
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	archive, err := download(ctx, archiveURL)
+	if err != nil {
 		return err
 	}
-	return nil
+	checksums, err := download(ctx, checksumsURL)
+	if err != nil {
+		return err
+	}
+	if err := verifyChecksum(archive, checksums, archiveName); err != nil {
+		return err
+	}
+	bin, err := extractBinary(archive)
+	if err != nil {
+		return err
+	}
+	return replaceExecutable(bin)
 }

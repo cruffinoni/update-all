@@ -1,6 +1,8 @@
+// Package cli builds the update-all command tree and runs updater jobs.
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -18,56 +20,48 @@ import (
 	"github.com/spf13/viper"
 )
 
-func NewRoot(version string) *cobra.Command {
-	var uninstallAgent, noOS bool
-	var v *viper.Viper
-	root := &cobra.Command{
-		Use: "update-all", Version: version, Short: "Update package managers and developer tools",
-		SilenceUsage: true, SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) > 0 {
-				return fmt.Errorf("unexpected arguments: %s", strings.Join(args, " "))
-			}
-			if uninstallAgent {
-				return agent.Uninstall()
-			}
-			options := config.Load(v)
-			if noOS {
-				options.OS = false
-			}
-			return run(options, version)
-		},
-	}
-	root.SetVersionTemplate("{{.Name}} {{.Version}}\n")
-	root.Flags().Bool("os", false, "Include OS system updates (sudo may be required depending on the packages updated)")
-	root.Flags().BoolVar(&noOS, "no-os", false, "Do not include OS system updates")
-	root.Flags().Int("jobs", 0, "Maximum number of parallel workers")
-	root.Flags().String("only", "", "Run only these comma-separated updater labels")
-	root.Flags().String("skip", "", "Skip these comma-separated updater labels")
-	root.Flags().BoolVar(&uninstallAgent, "uninstall-agent", false, "Remove a previously installed scheduler")
-	v = config.NewViper(root)
-	root.AddCommand(newUpdateCommand())
-	return root
-}
-
-func newUpdateCommand() *cobra.Command {
-	return &cobra.Command{Use: "update", Short: "Update update-all from GitHub Releases", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
-		if err := selfupdate.Update(); err != nil {
-			return err
-		}
-		fmt.Println("update-all updated successfully.")
-		return nil
-	}}
-}
-
 type exitError struct{ code int }
 
 func (e *exitError) Error() string { return fmt.Sprintf("exit %d", e.code) }
 
-func run(options config.Options, version string) error {
+// labels parses a comma-separated list into uppercase labels.
+func labels(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, label := range strings.Split(s, ",") {
+		label = strings.ToUpper(strings.TrimSpace(label))
+		if label != "" {
+			out[label] = true
+		}
+	}
+	return out
+}
+
+// filter keeps the updaters selected by the OS, only, and skip options.
+func filter(all []updater.Updater, options config.Options) []updater.Updater {
+	only := labels(options.Only)
+	skip := labels(options.Skip)
+	out := make([]updater.Updater, 0, len(all))
+	for _, u := range all {
+		if u.RequiresOS && !options.OS {
+			continue
+		}
+		if len(only) > 0 && !only[u.Label] {
+			continue
+		}
+		if skip[u.Label] {
+			continue
+		}
+		out = append(out, u)
+	}
+	return out
+}
+
+// run executes the selected updaters and prints the failure, summary, and
+// version reports.
+func run(ctx context.Context, options config.Options, version string) error {
 	if runner.IsTerminal() && os.Getenv(selfupdate.SkipEnv) == "" {
-		if update, declined := selfupdate.AskUpdate(version); update {
-			if err := selfupdate.Update(); err == nil {
+		if update, declined := selfupdate.AskUpdate(ctx, version); update {
+			if err := selfupdate.Update(ctx); err == nil {
 				exe, e := os.Executable()
 				if e == nil {
 					env := append(os.Environ(), selfupdate.SkipEnv+"=1")
@@ -102,7 +96,7 @@ func run(options config.Options, version string) error {
 	started := time.Now()
 	all := updater.All()
 	selected := filter(all, options)
-	sequential, parallel := []updater.Updater{}, []updater.Updater{}
+	var sequential, parallel []updater.Updater
 	needsSudo := false
 	for _, u := range selected {
 		if u.Sequential {
@@ -136,7 +130,7 @@ func run(options config.Options, version string) error {
 	}
 	seqResults := runner.RunSequential(sequential, broker, func(s string) { fmt.Println(s) })
 	parResults := runner.RunParallel(parallel, jobs, broker)
-	osResults := []runner.Result{}
+	var osResults []runner.Result
 	if osUpdater != nil {
 		osResults = runner.RunSequential([]updater.Updater{*osUpdater}, broker, func(s string) { fmt.Println(s) })
 	}
@@ -154,37 +148,52 @@ func run(options config.Options, version string) error {
 	return nil
 }
 
-func filter(all []updater.Updater, options config.Options) []updater.Updater {
-	only := labels(options.Only)
-	skip := labels(options.Skip)
-	out := make([]updater.Updater, 0, len(all))
-	for _, u := range all {
-		if u.RequiresOS && !options.OS {
-			continue
+func newUpdateCommand() *cobra.Command {
+	return &cobra.Command{Use: "update", Short: "Update update-all from GitHub Releases", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+		if err := selfupdate.Update(cmd.Context()); err != nil {
+			return err
 		}
-		if len(only) > 0 && !only[u.Label] {
-			continue
-		}
-		if skip[u.Label] {
-			continue
-		}
-		out = append(out, u)
-	}
-	return out
+		fmt.Println("update-all updated successfully.")
+		return nil
+	}}
 }
-func labels(s string) map[string]bool {
-	out := map[string]bool{}
-	for _, label := range strings.Split(s, ",") {
-		label = strings.ToUpper(strings.TrimSpace(label))
-		if label != "" {
-			out[label] = true
-		}
+
+// NewRoot builds the root command with global flags and the update subcommand.
+func NewRoot(version string) *cobra.Command {
+	var uninstallAgent, noOS bool
+	var v *viper.Viper
+	root := &cobra.Command{
+		Use: "update-all", Version: version, Short: "Update package managers and developer tools",
+		SilenceUsage: true, SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return fmt.Errorf("unexpected arguments: %s", strings.Join(args, " "))
+			}
+			if uninstallAgent {
+				return agent.Uninstall()
+			}
+			options := config.Load(v)
+			if noOS {
+				options.OS = false
+			}
+			return run(cmd.Context(), options, version)
+		},
 	}
-	return out
+	root.SetVersionTemplate("{{.Name}} {{.Version}}\n")
+	root.Flags().Bool("os", false, "Include OS system updates (sudo may be required depending on the packages updated)")
+	root.Flags().BoolVar(&noOS, "no-os", false, "Do not include OS system updates")
+	root.Flags().Int("jobs", 0, "Maximum number of parallel workers")
+	root.Flags().String("only", "", "Run only these comma-separated updater labels")
+	root.Flags().String("skip", "", "Skip these comma-separated updater labels")
+	root.Flags().BoolVar(&uninstallAgent, "uninstall-agent", false, "Remove a previously installed scheduler")
+	v = config.NewViper(root)
+	root.AddCommand(newUpdateCommand())
+	return root
 }
+
+// ExitCode maps a command error to the process exit status.
 func ExitCode(err error) int {
-	var exit *exitError
-	if errors.As(err, &exit) {
+	if exit, ok := errors.AsType[*exitError](err); ok {
 		return exit.code
 	}
 	if err != nil {
