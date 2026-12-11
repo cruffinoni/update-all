@@ -90,14 +90,20 @@ func run(ctx context.Context, options config.Options, version string) error {
 
 	if runner.IsTerminal() && os.Getenv(selfupdate.SkipEnv) == "" {
 		if update, declined := selfupdate.AskUpdate(ctx, version); update {
-			if err := selfupdate.Update(ctx); err == nil {
-				exe, e := os.Executable()
-				if e == nil {
-					env := append(os.Environ(), selfupdate.SkipEnv+"=1")
-					return syscall.Exec(exe, os.Args, env)
-				}
-			} else {
+			updated, err := selfupdate.Update(ctx, version)
+			switch {
+			case err != nil:
 				fmt.Println("⚠ Self-update failed — continuing with the current version.")
+			case !updated:
+				fmt.Println("update-all is already up to date.")
+			default:
+				exe, e := os.Executable()
+				if e != nil {
+					fmt.Printf("⚠ Could not re-exec update-all: %v\n", e)
+					break
+				}
+				env := append(os.Environ(), selfupdate.SkipEnv+"=1")
+				return syscall.Exec(exe, os.Args, env)
 			}
 		} else if declined != "" {
 			if err := selfupdate.MarkDeclined(declined); err != nil {
@@ -259,10 +265,15 @@ func run(ctx context.Context, options config.Options, version string) error {
 	return nil
 }
 
-func newUpdateCommand() *cobra.Command {
+func newUpdateCommand(version string) *cobra.Command {
 	return &cobra.Command{Use: "update", Short: "Update update-all from GitHub Releases", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
-		if err := selfupdate.Update(cmd.Context()); err != nil {
+		updated, err := selfupdate.Update(cmd.Context(), version)
+		if err != nil {
 			return err
+		}
+		if !updated {
+			fmt.Println("update-all is already up to date.")
+			return nil
 		}
 		fmt.Println("update-all updated successfully.")
 		return nil
@@ -299,7 +310,7 @@ func NewRoot(version string) *cobra.Command {
 	root.Flags().Bool("plain", false, "Disable the inline progress dashboard")
 	root.Flags().BoolVar(&uninstallAgent, "uninstall-agent", false, "Remove a previously installed scheduler")
 	v = config.NewViper(root)
-	root.AddCommand(newUpdateCommand())
+	root.AddCommand(newUpdateCommand(version))
 	return root
 }
 

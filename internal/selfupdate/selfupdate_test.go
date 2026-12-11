@@ -6,105 +6,274 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/cruffinoni/goreleasekit/release"
+	"github.com/cruffinoni/goreleasekit/semver"
+	"github.com/cruffinoni/goreleasekit/updater"
 )
 
-func TestNewer(t *testing.T) {
-	for _, tc := range []struct {
-		candidate, current string
-		want               bool
-	}{
-		{"2.0.11", "2.0.10", true},
-		{"2.1.0", "2.0.99", true},
-		{"3.0.0", "2.99.99", true},
-		{"2.0.10", "2.0.10", false},
-		{"2.0.9", "2.0.10", false},
-		{"bad", "2.0.0", false},
-		{"2.0.0", "bad", false},
-	} {
-		if got := newer(tc.candidate, tc.current); got != tc.want {
-			t.Errorf("newer(%q,%q)=%v want %v", tc.candidate, tc.current, got, tc.want)
+func mustVersion(t *testing.T, value string) semver.Version {
+	t.Helper()
+	version, err := semver.Parse(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return version
+}
+
+func testArchive(t *testing.T, platform release.Platform, content string) ([]byte, string) {
+	t.Helper()
+	var archive bytes.Buffer
+	gzipWriter := gzip.NewWriter(&archive)
+	tarWriter := tar.NewWriter(gzipWriter)
+	data := []byte(content)
+	if err := tarWriter.WriteHeader(&tar.Header{
+		Name:     platform.Executable(Binary),
+		Mode:     0o755,
+		Size:     int64(len(data)),
+		Typeflag: tar.TypeReg,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tarWriter.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := tarWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzipWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(archive.Bytes())
+	return archive.Bytes(), hex.EncodeToString(sum[:])
+}
+
+func releaseServer(t *testing.T, tag, archiveName string, archive []byte, checksum string) *httptest.Server {
+	t.Helper()
+	prefix := "/" + Repo
+	mux := http.NewServeMux()
+	mux.HandleFunc(prefix+"/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", prefix+"/releases/tag/"+tag)
+		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc(prefix+"/releases/download/"+tag+"/checksums.txt", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "%s  %s\n", checksum, archiveName)
+	})
+	mux.HandleFunc(prefix+"/releases/download/"+tag+"/"+archiveName, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(archive)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
+func newTestUpdater(t *testing.T, server *httptest.Server, executable string, platform release.Platform) *updater.Updater {
+	t.Helper()
+	repo, err := release.ParseRepository(Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := updater.New(repo, Binary,
+		updater.WithBaseURL(server.URL),
+		updater.WithHTTPClient(server.Client()),
+		updater.WithExecutable(executable),
+		updater.WithPlatform(platform),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u
+}
+
+func useUpdater(t *testing.T, u *updater.Updater) {
+	t.Helper()
+	previous := newUpdater
+	newUpdater = func() (*updater.Updater, error) { return u, nil }
+	t.Cleanup(func() { newUpdater = previous })
+}
+
+func interactiveForTest(t *testing.T) {
+	t.Helper()
+	previous := interactive
+	interactive = func() bool { return true }
+	t.Cleanup(func() { interactive = previous })
+}
+
+func usePrompt(t *testing.T, fn func(latest, current string) bool) {
+	t.Helper()
+	previous := prompt
+	prompt = fn
+	t.Cleanup(func() { prompt = previous })
+}
+
+func writeExecutable(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), Binary)
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestUpdateReplacesExecutable(t *testing.T) {
+	platform := release.CurrentPlatform()
+	executable := writeExecutable(t, "old")
+	version := mustVersion(t, "3.0.1")
+	archiveName, err := release.ArchiveName(Binary, version, platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, sum := testArchive(t, platform, "new")
+	server := releaseServer(t, "v3.0.1", archiveName, archive, sum)
+	useUpdater(t, newTestUpdater(t, server, executable, platform))
+
+	updated, err := Update(t.Context(), "3.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated {
+		t.Fatal("Update() reported no update for 3.0.0")
+	}
+	content, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "new" {
+		t.Fatalf("executable content = %q, want new", content)
+	}
+
+	updated, err = Update(t.Context(), "3.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated {
+		t.Fatal("Update() replaced an already-current executable")
+	}
+}
+
+func TestUpdateRejectsChecksumMismatch(t *testing.T) {
+	platform := release.CurrentPlatform()
+	executable := writeExecutable(t, "old")
+	version := mustVersion(t, "3.0.1")
+	archiveName, err := release.ArchiveName(Binary, version, platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, _ := testArchive(t, platform, "new")
+	server := releaseServer(t, "v3.0.1", archiveName, archive, strings.Repeat("0", 64))
+	useUpdater(t, newTestUpdater(t, server, executable, platform))
+
+	_, err = Update(t.Context(), "3.0.0")
+	if err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("Update() error = %v, want checksum failure", err)
+	}
+	content, readErr := os.ReadFile(executable)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(content) != "old" {
+		t.Fatalf("executable content = %q, want old", content)
+	}
+}
+
+func TestUpdateNoRelease(t *testing.T) {
+	platform := release.CurrentPlatform()
+	executable := writeExecutable(t, "old")
+	server := httptest.NewServer(http.HandlerFunc(http.NotFound))
+	t.Cleanup(server.Close)
+	useUpdater(t, newTestUpdater(t, server, executable, platform))
+
+	if _, err := Update(t.Context(), "3.0.0"); err == nil {
+		t.Fatal("Update() accepted a repository without releases")
+	}
+}
+
+func TestUpdateDevelopmentBuild(t *testing.T) {
+	platform := release.CurrentPlatform()
+	executable := writeExecutable(t, "old")
+	server := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	useUpdater(t, newTestUpdater(t, server, executable, platform))
+
+	_, err := Update(t.Context(), "dev")
+	if err == nil || !strings.Contains(err.Error(), "development build") {
+		t.Fatalf("Update() error = %v, want development-build guidance", err)
+	}
+}
+
+func TestAskUpdateAccepts(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	interactiveForTest(t)
+	usePrompt(t, func(latest, current string) bool {
+		if latest != "3.0.1" || current != "3.0.0" {
+			t.Fatalf("prompt(%q, %q)", latest, current)
 		}
+		return true
+	})
+	platform := release.CurrentPlatform()
+	executable := writeExecutable(t, "old")
+	server := releaseServer(t, "v3.0.1", "update-all_3.0.1_"+platform.OS+"_"+platform.Arch+".tar.gz", nil, "")
+	useUpdater(t, newTestUpdater(t, server, executable, platform))
+
+	accepted, declined := AskUpdate(t.Context(), "3.0.0")
+	if !accepted || declined != "" {
+		t.Fatalf("AskUpdate() = (%v, %q), want (true, \"\")", accepted, declined)
 	}
 }
 
-func TestExtractReleaseBinary(t *testing.T) {
-	var archive bytes.Buffer
-	gz := gzip.NewWriter(&archive)
-	tw := tar.NewWriter(gz)
-	data := []byte("binary-data")
-	if err := tw.WriteHeader(&tar.Header{Name: "update-all", Mode: 0o755, Size: int64(len(data)), Typeflag: tar.TypeReg}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tw.Write(data); err != nil {
-		t.Fatal(err)
-	}
-	_ = tw.Close()
-	_ = gz.Close()
-	got, err := extractBinary(archive.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, data) {
-		t.Fatalf("binary = %q, want %q", got, data)
+func TestAskUpdateDeclines(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	interactiveForTest(t)
+	usePrompt(t, func(latest, current string) bool { return false })
+	platform := release.CurrentPlatform()
+	executable := writeExecutable(t, "old")
+	server := releaseServer(t, "v3.0.1", "update-all_3.0.1_"+platform.OS+"_"+platform.Arch+".tar.gz", nil, "")
+	useUpdater(t, newTestUpdater(t, server, executable, platform))
+
+	accepted, declined := AskUpdate(t.Context(), "3.0.0")
+	if accepted || declined != "3.0.1" {
+		t.Fatalf("AskUpdate() = (%v, %q), want (false, \"3.0.1\")", accepted, declined)
 	}
 }
 
-func TestExtractReleaseBinaryMissing(t *testing.T) {
-	var archive bytes.Buffer
-	gz := gzip.NewWriter(&archive)
-	tw := tar.NewWriter(gz)
-	if err := tw.WriteHeader(&tar.Header{Name: "README.md", Mode: 0o644, Size: 2, Typeflag: tar.TypeReg}); err != nil {
+func TestAskUpdateSuppressesDeclinedVersion(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	interactiveForTest(t)
+	usePrompt(t, func(string, string) bool {
+		t.Fatal("prompt called for a declined version")
+		return false
+	})
+	if err := MarkDeclined("3.0.1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tw.Write([]byte("ok")); err != nil {
-		t.Fatal(err)
-	}
-	_ = tw.Close()
-	_ = gz.Close()
-	if _, err := extractBinary(archive.Bytes()); err == nil {
-		t.Fatal("extractBinary() accepted an archive without the update-all binary")
+	platform := release.CurrentPlatform()
+	executable := writeExecutable(t, "old")
+	server := releaseServer(t, "v3.0.1", "update-all_3.0.1_"+platform.OS+"_"+platform.Arch+".tar.gz", nil, "")
+	useUpdater(t, newTestUpdater(t, server, executable, platform))
+
+	accepted, declined := AskUpdate(t.Context(), "3.0.0")
+	if accepted || declined != "" {
+		t.Fatalf("AskUpdate() = (%v, %q), want (false, \"\")", accepted, declined)
 	}
 }
 
-func TestSelectAssets(t *testing.T) {
-	rel := &release{TagName: "v3.1.0", Assets: []asset{
-		{Name: "update-all_3.1.0_linux_amd64.tar.gz", URL: "https://example.test/archive"},
-		{Name: "update-all_3.1.0_checksums.txt", URL: "https://example.test/checksums"},
-		{Name: "update-all_3.1.0_darwin_arm64.tar.gz", URL: "https://example.test/other"},
-	}}
-	archiveURL, checksumsURL, name, err := selectAssets(rel, "linux", "amd64")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if archiveURL != "https://example.test/archive" || checksumsURL != "https://example.test/checksums" || name != "update-all_3.1.0_linux_amd64.tar.gz" {
-		t.Fatalf("assets = %q, %q, %q", archiveURL, checksumsURL, name)
-	}
-	if _, _, _, err := selectAssets(rel, "linux", "arm64"); err == nil {
-		t.Fatal("selectAssets() accepted a release without a matching archive")
-	}
-	if _, _, _, err := selectAssets(&release{TagName: "v3.1.0", Assets: rel.Assets[:1]}, "linux", "amd64"); err == nil {
-		t.Fatal("selectAssets() accepted a release without checksums")
-	}
-}
+func TestAskUpdateSuppressedByEnvironment(t *testing.T) {
+	t.Setenv(SkipEnv, "1")
+	usePrompt(t, func(string, string) bool {
+		t.Fatal("prompt called with SkipEnv set")
+		return false
+	})
 
-func TestVerifyChecksum(t *testing.T) {
-	archive := []byte("archive-bytes")
-	sum := sha256.Sum256(archive)
-	checksums := []byte(hex.EncodeToString(sum[:]) + "  update-all_3.0.0_linux_amd64.tar.gz\n")
-	if err := verifyChecksum(archive, checksums, "update-all_3.0.0_linux_amd64.tar.gz"); err != nil {
-		t.Fatalf("verifyChecksum() = %v", err)
-	}
-	if err := verifyChecksum([]byte("tampered"), checksums, "update-all_3.0.0_linux_amd64.tar.gz"); err == nil {
-		t.Fatal("verifyChecksum() accepted a digest mismatch")
-	}
-	if err := verifyChecksum(archive, checksums, "update-all_3.0.0_darwin_arm64.tar.gz"); err == nil {
-		t.Fatal("verifyChecksum() accepted an archive missing from the checksum file")
+	accepted, declined := AskUpdate(t.Context(), "3.0.0")
+	if accepted || declined != "" {
+		t.Fatalf("AskUpdate() = (%v, %q), want (false, \"\")", accepted, declined)
 	}
 }
 
@@ -118,74 +287,5 @@ func TestMarkDeclinedRoundTrip(t *testing.T) {
 	}
 	if got := declinedVersion(); got != "3.1.0" {
 		t.Fatalf("declinedVersion() = %q, want 3.1.0", got)
-	}
-}
-
-func TestReplaceFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "update-all")
-	if err := os.WriteFile(path, []byte("old"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := replaceFile(path, []byte("new"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "new" {
-		t.Fatalf("content = %q, want new", data)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o755 {
-		t.Fatalf("mode = %o, want 755", info.Mode().Perm())
-	}
-}
-
-func TestLatest(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/repos/"+Repo+"/releases/latest" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"tag_name":"v3.1.0","assets":[{"name":"update-all_3.1.0_linux_amd64.tar.gz","browser_download_url":"https://example.test/archive"}]}`))
-	}))
-	t.Cleanup(server.Close)
-	previous := apiBaseURL
-	apiBaseURL = server.URL
-	t.Cleanup(func() { apiBaseURL = previous })
-
-	got, err := Latest(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.TagName != "v3.1.0" || len(got.Assets) != 1 || got.Assets[0].URL != "https://example.test/archive" {
-		t.Fatalf("release = %+v", got)
-	}
-}
-
-func TestDownload(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/missing" {
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = w.Write([]byte("payload"))
-	}))
-	t.Cleanup(server.Close)
-
-	data, err := download(t.Context(), server.URL+"/file")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "payload" {
-		t.Fatalf("download() = %q", data)
-	}
-	if _, err := download(t.Context(), server.URL+"/missing"); err == nil || !strings.Contains(err.Error(), "download failed") {
-		t.Fatalf("download() error = %v", err)
 	}
 }
