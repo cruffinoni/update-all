@@ -1,3 +1,4 @@
+// Package updater defines the catalog of tools that update-all can update.
 package updater
 
 import (
@@ -10,6 +11,7 @@ import (
 	"strings"
 )
 
+// Spec describes how to detect a tool and read its version.
 type Spec struct {
 	Executable  string
 	VersionArgs []string
@@ -17,6 +19,8 @@ type Spec struct {
 	LoginShell  bool
 }
 
+// Updater is one labeled update step with an availability check and shell
+// commands.
 type Updater struct {
 	Label       string
 	Description string
@@ -44,6 +48,19 @@ var commandSpecs = map[string]Spec{
 	"code": {Executable: "code", VersionArgs: []string{"--version"}, Platforms: []string{"darwin"}},
 }
 
+// shellPrefix loads NVM when the user installed Node tooling through it.
+func shellPrefix() string {
+	return `export NVM_DIR="$HOME/.nvm"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1; `
+}
+
+// loginShellAvailable reports whether name resolves inside a login shell.
+func loginShellAvailable(name string) bool {
+	cmd := exec.Command("bash", "-lc", "export NVM_DIR=\"$HOME/.nvm\"; [ -s \"$NVM_DIR/nvm.sh\" ] && . \"$NVM_DIR/nvm.sh\" >/dev/null 2>&1; command -v \"$1\"", "update-all", name)
+	return cmd.Run() == nil
+}
+
+// Available reports whether the spec's executable exists on the current
+// platform.
 func (s Spec) Available() bool {
 	if len(s.Platforms) > 0 {
 		ok := false
@@ -63,17 +80,13 @@ func (s Spec) Available() bool {
 	return err == nil
 }
 
-func Available(name string) bool { spec, ok := commandSpecs[name]; return ok && spec.Available() }
-
-func loginShellAvailable(name string) bool {
-	cmd := exec.Command("bash", "-lc", "export NVM_DIR=\"$HOME/.nvm\"; [ -s \"$NVM_DIR/nvm.sh\" ] && . \"$NVM_DIR/nvm.sh\" >/dev/null 2>&1; command -v \"$1\"", "update-all", name)
-	return cmd.Run() == nil
+// Available reports whether the named tool from the catalog is installed.
+func Available(name string) bool {
+	spec, ok := commandSpecs[name]
+	return ok && spec.Available()
 }
 
-func shellPrefix() string {
-	return `export NVM_DIR="$HOME/.nvm"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1; `
-}
-
+// brewCommands returns the Homebrew update commands for the current platform.
 func brewCommands() []string {
 	commands := []string{"brew update", "brew upgrade"}
 	if runtime.GOOS == "darwin" {
@@ -82,6 +95,7 @@ func brewCommands() []string {
 	return append(commands, "brew autoremove", "brew cleanup --prune=all", "brew doctor || true")
 }
 
+// yarnV1Present reports whether the installed Yarn is version 1.
 func yarnV1Present() bool {
 	if !commandSpecs["yarn"].Available() {
 		return false
@@ -96,6 +110,7 @@ func yarnV1Present() bool {
 	return err == nil && major == 1
 }
 
+// All returns the updater catalog in execution order.
 func All() []Updater {
 	return []Updater{
 		{Label: "BREW", Description: "Homebrew formulae & casks", Check: commandSpecs["brew"].Available, Sequential: true, Commands: brewCommands(), ErrorLines: 30, AutoAnswer: true},
@@ -122,10 +137,12 @@ func All() []Updater {
 	}
 }
 
+// VersionSpecs returns the tools whose versions are printed after a run.
 func VersionSpecs() []Spec {
 	return []Spec{commandSpecs["brew"], {Executable: "node", VersionArgs: []string{"-v"}}, commandSpecs["npm"], commandSpecs["pnpm"], commandSpecs["yarn"], {Executable: "rustc", VersionArgs: []string{"-V"}}, {Executable: "go", VersionArgs: []string{"version"}}, {Executable: "python3", VersionArgs: []string{"--version"}}, commandSpecs["code"], commandSpecs["claude"]}
 }
 
+// VersionCommand builds the command that prints the spec's version.
 func (s Spec) VersionCommand() *exec.Cmd {
 	args := append([]string{s.Executable}, s.VersionArgs...)
 	if s.LoginShell {
@@ -134,4 +151,5 @@ func (s Spec) VersionCommand() *exec.Cmd {
 	return exec.Command(args[0], args[1:]...)
 }
 
+// String formats the updater as its label and description.
 func (u Updater) String() string { return fmt.Sprintf("%s: %s", u.Label, u.Description) }

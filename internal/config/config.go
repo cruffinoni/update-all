@@ -1,3 +1,5 @@
+// Package config resolves update-all options from flags and environment
+// variables.
 package config
 
 import (
@@ -16,6 +18,7 @@ type Options struct {
 	Skip string
 }
 
+// NewViper binds the command flags and UPDATE_ALL_* environment variables.
 func NewViper(cmd *cobra.Command) *viper.Viper {
 	v := viper.New()
 	v.SetEnvPrefix("UPDATE_ALL")
@@ -26,6 +29,7 @@ func NewViper(cmd *cobra.Command) *viper.Viper {
 	return v
 }
 
+// Load reads the resolved options from v.
 func Load(v *viper.Viper) Options {
 	return Options{
 		OS: v.GetBool("os"), Jobs: v.GetInt("jobs"), Only: v.GetString("only"),

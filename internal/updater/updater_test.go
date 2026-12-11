@@ -10,7 +10,7 @@ func TestCatalogLabelsAndExecutionPasses(t *testing.T) {
 	all := All()
 	want := []string{"BREW", "APT", "SNAP", "FLATPAK", "MAS", "NPM", "PNPM", "YARN", "PIPX", "RUST", "CARGO", "ASDF", "MISE", "TAILSCALE", "HERMES", "CLAUDE", "OMZ"}
 	got := make([]string, 0, len(all))
-	sequential := []string{}
+	var sequential []string
 	for _, item := range all {
 		got = append(got, item.Label)
 		if item.Sequential {

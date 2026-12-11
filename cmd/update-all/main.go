@@ -1,3 +1,4 @@
+// Command update-all updates package managers and developer tools.
 package main
 
 import (

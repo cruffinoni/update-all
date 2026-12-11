@@ -1,3 +1,5 @@
+// Package agent removes schedulers installed by earlier versions of
+// update-all.
 package agent
 
 import (
@@ -9,6 +11,8 @@ import (
 	"strings"
 )
 
+// Paths returns the scheduler service and timer paths for the current
+// platform. The timer path is empty on macOS.
 func Paths() (service, timer string) {
 	home, _ := os.UserHomeDir()
 	if runtime.GOOS == "darwin" {
