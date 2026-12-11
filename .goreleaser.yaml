@@ -3,22 +3,40 @@ version: 2
 project_name: update-all
 
 builds:
-  - id: update-all
+  - id: binary
     main: ./cmd/update-all
-    binary: update-all
-    goos: [darwin, linux]
+    binary: "{{ .ProjectName }}"
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin]
     goarch: [amd64, arm64]
-    env: [CGO_ENABLED=0]
+    flags:
+      - -trimpath
     ldflags:
-      - -s -w -X main.version={{ .Version }}
+      - -s -w
+      - -X github.com/cruffinoni/goreleasekit/buildinfo.version={{ .Version }}
+      - -X github.com/cruffinoni/goreleasekit/buildinfo.commit={{ .FullCommit }}
+      - -X github.com/cruffinoni/goreleasekit/buildinfo.date={{ .Date }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
 
 archives:
-  - formats: [tar.gz]
+  - id: default
+    ids: [binary]
+    formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    wrap_in_directory: false
 
 checksum:
-  name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"
+  name_template: checksums.txt
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ .Version }}-snapshot"
+
+changelog:
+  use: git
+  sort: asc
 
 release:
-  draft: false
   prerelease: auto
+  make_latest: '{{ envOrDefault "GORELEASEKIT_MAKE_LATEST" "false" }}'
