@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - Use Go as the implementation and GitHub Releases for installation and self-updates.
+- Remove background and scheduled update features: `--background`, `--install-agent`, the `logs` command, daily idempotency, notifications, and sudo keepalive. `--uninstall-agent` remains to clean up schedulers installed by earlier versions.
 
 ## [2.0.10] - 2026-10-01
 
