@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.0.4] - 2026-12-12
+
+### Added
+- Version bump to 3.0.4
+
 ## [Unreleased]
 
 ### Added
