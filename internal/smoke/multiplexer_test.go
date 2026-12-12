@@ -43,6 +43,8 @@ TERM=xterm-256color
 export TERM
 UPDATE_ALL_NO_SELF_UPDATE=1
 export UPDATE_ALL_NO_SELF_UPDATE
+GOTELEMETRY=off
+export GOTELEMETRY
 %s --only BREW
 echo EXIT:$?
 `, shellQuote(fake), shellQuote(home), shellQuote(bin))
