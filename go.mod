@@ -5,7 +5,7 @@ go 1.27.2
 require (
 	github.com/charmbracelet/x/ansi v0.11.9
 	github.com/creack/pty v1.1.24
-	github.com/cruffinoni/goreleasekit v0.0.1
+	github.com/cruffinoni/goreleasekit v0.1.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.21.0
 	golang.org/x/sync v0.25.0
