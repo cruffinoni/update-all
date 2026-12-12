@@ -157,8 +157,8 @@ func TestFrameShowsSilenceNotice(t *testing.T) {
 	d := testDashboard([]JobSpec{{Label: "RUST"}}, Options{}, now)
 	d.Observe(runner.Event{Kind: runner.EventStart, Label: "RUST"})
 	joined := strings.Join(d.frame(80, 24, now.Add(12*time.Second)), "\n")
-	if !strings.Contains(joined, "no output for 12s") {
-		t.Fatalf("silence notice missing:\n%s", joined)
+	if !strings.Contains(joined, "⏸ 12s") {
+		t.Fatalf("silence marker missing:\n%s", joined)
 	}
 }
 
@@ -168,5 +168,87 @@ func TestFrameCompactForTinyTerminal(t *testing.T) {
 	lines := d.frame(80, 2, now)
 	if len(lines) != 1 || !strings.Contains(lines[0], "update-all") {
 		t.Fatalf("compact frame = %v", lines)
+	}
+}
+
+func TestFrameRightAlignsMetadata(t *testing.T) {
+	now := time.Unix(1000, 0)
+	d := testDashboard([]JobSpec{{Label: "BREW"}}, Options{Workers: 6}, now)
+	d.Observe(runner.Event{Kind: runner.EventStart, Label: "BREW"})
+	d.Observe(runner.Event{Kind: runner.EventCommand, Label: "BREW", Text: "brew upgrade"})
+	d.Observe(runner.Event{Kind: runner.EventProcess, Label: "BREW", PID: 8812})
+	row := d.frame(80, 24, now.Add(34*time.Second))[1]
+	if !strings.HasSuffix(row, "pid 8812 · ⏸ 34s") {
+		t.Fatalf("metadata is not right-aligned:\n%q", row)
+	}
+	at := strings.Index(row, "pid 8812")
+	if at < 2 || row[at-1] != ' ' || row[at-2] != ' ' {
+		t.Fatalf("command and metadata are not separated by a gap:\n%q", row)
+	}
+	if width := ansi.StringWidth(row); width > 80 {
+		t.Fatalf("row width = %d, want <= 80", width)
+	}
+}
+
+func TestFrameLongCommandKeepsMetadata(t *testing.T) {
+	now := time.Unix(1000, 0)
+	command := "npm install --global @scope/some-really-long-package-name --greedy --no-audit --fund=false"
+	d := testDashboard([]JobSpec{{Label: "NPM"}}, Options{Workers: 6}, now)
+	d.Observe(runner.Event{Kind: runner.EventStart, Label: "NPM"})
+	d.Observe(runner.Event{Kind: runner.EventCommand, Label: "NPM", Text: command})
+	d.Observe(runner.Event{Kind: runner.EventProcess, Label: "NPM", PID: 12033})
+	row := d.frame(80, 24, now.Add(34*time.Second))[1]
+	if !strings.HasSuffix(row, "pid 12033 · ⏸ 34s") {
+		t.Fatalf("metadata missing or not right-aligned:\n%q", row)
+	}
+	if !strings.Contains(row, "…") || !strings.Contains(row, "npm install") {
+		t.Fatalf("command was not elided in place:\n%q", row)
+	}
+	if width := ansi.StringWidth(row); width > 80 {
+		t.Fatalf("row width = %d, want <= 80", width)
+	}
+}
+
+func TestFrameLinesFitEveryWidth(t *testing.T) {
+	now := time.Unix(1000, 0)
+	command := "npm install --global @scope/some-really-long-package-name --greedy --no-audit --fund=false"
+	for _, width := range []int{40, 60, 80, 120} {
+		d := testDashboard([]JobSpec{{Label: "NPM"}}, Options{Workers: 6}, now)
+		d.Observe(runner.Event{Kind: runner.EventStart, Label: "NPM"})
+		d.Observe(runner.Event{Kind: runner.EventCommand, Label: "NPM", Text: command})
+		d.Observe(runner.Event{Kind: runner.EventLine, Label: "NPM", Text: strings.Repeat("x", 300)})
+		d.Observe(runner.Event{Kind: runner.EventProcess, Label: "NPM", PID: 12033})
+		for _, line := range d.frame(width, 24, now.Add(46*time.Second)) {
+			if got := ansi.StringWidth(line); got > width {
+				t.Fatalf("width %d: line is %d cells: %q", width, got, line)
+			}
+		}
+	}
+}
+
+func TestFrameDropsMetadataBeforeCommand(t *testing.T) {
+	now := time.Unix(1000, 0)
+	command := "npm install --global @scope/some-really-long-package-name --greedy --no-audit --fund=false"
+	d := testDashboard([]JobSpec{{Label: "NPM"}}, Options{Workers: 6}, now)
+	d.Observe(runner.Event{Kind: runner.EventStart, Label: "NPM"})
+	d.Observe(runner.Event{Kind: runner.EventCommand, Label: "NPM", Text: command})
+	d.Observe(runner.Event{Kind: runner.EventProcess, Label: "NPM", PID: 12033})
+	row := d.frame(40, 24, now.Add(46*time.Second))[1]
+	if strings.Contains(row, "⏸") || strings.Contains(row, "pid ") {
+		t.Fatalf("metadata should yield to the command at 40 columns:\n%q", row)
+	}
+	if !strings.Contains(row, "npm") {
+		t.Fatalf("command missing at 40 columns:\n%q", row)
+	}
+}
+
+func TestElideCommandKeepsHeadAndTail(t *testing.T) {
+	command := "npm install --global @scope/some-really-long-package-name --greedy --no-audit --fund=false"
+	got := elideCommand(command, 47)
+	if width := ansi.StringWidth(got); width > 47 {
+		t.Fatalf("elided width = %d, want <= 47", width)
+	}
+	if !strings.HasPrefix(got, "npm install") || !strings.HasSuffix(got, "--fund=false") || !strings.Contains(got, "…") {
+		t.Fatalf("elided command = %q", got)
 	}
 }

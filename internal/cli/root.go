@@ -17,6 +17,7 @@ import (
 	"github.com/cruffinoni/update-all/internal/dashboard"
 	"github.com/cruffinoni/update-all/internal/runner"
 	"github.com/cruffinoni/update-all/internal/selfupdate"
+	"github.com/cruffinoni/update-all/internal/ui"
 	"github.com/cruffinoni/update-all/internal/updater"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -87,6 +88,7 @@ func interruptContext(parent context.Context) (context.Context, context.CancelFu
 func run(ctx context.Context, options config.Options, version string) error {
 	ctx, cancel := interruptContext(ctx)
 	defer cancel()
+	color := ui.Enabled(ui.ParseColor(options.Color), os.Stdout)
 
 	if runner.IsTerminal() && os.Getenv(selfupdate.SkipEnv) == "" {
 		if update, declined := selfupdate.AskUpdate(ctx, version); update {
@@ -113,7 +115,7 @@ func run(ctx context.Context, options config.Options, version string) error {
 		}
 	}
 	if ctx.Err() != nil {
-		fmt.Println("Run cancelled.")
+		fmt.Println(ui.Paint(color, ui.Yellow, "Run cancelled."))
 		return &exitError{code: 130}
 	}
 	workers := options.Jobs
@@ -169,7 +171,7 @@ func run(ctx context.Context, options config.Options, version string) error {
 		if osUpdater != nil {
 			specs = append(specs, dashboard.JobSpec{Label: osUpdater.Label, Description: osUpdater.Description})
 		}
-		dash = dashboard.New(specs, dashboard.Options{Out: os.Stdout, Color: dashboard.ColorEnabled(), Workers: workers, OS: options.OS, Sudo: needsSudo})
+		dash = dashboard.New(specs, dashboard.Options{Out: os.Stdout, Color: color, Workers: workers, OS: options.OS, Sudo: needsSudo})
 		dash.Start()
 		defer dash.Stop()
 		sink = dash
@@ -213,7 +215,7 @@ func run(ctx context.Context, options config.Options, version string) error {
 				dash.Stop()
 			}
 			if errors.Is(err, context.Canceled) {
-				fmt.Println("Run cancelled.")
+				fmt.Println(ui.Paint(color, ui.Yellow, "Run cancelled."))
 				return &exitError{code: 130}
 			}
 			return fmt.Errorf("sudo authentication failed — aborting before running any updaters: %w", err)
@@ -242,21 +244,21 @@ func run(ctx context.Context, options config.Options, version string) error {
 		dash.Finish(cancelled)
 		dash.Stop()
 	}
-	runner.PrintFailures(results)
+	runner.PrintFailures(os.Stdout, results, color)
 	_, fail := runner.ResultsSummary(results)
 	elapsed := time.Since(started)
 	if len(results) > 0 {
-		runner.PrintSummary(results, elapsed)
+		runner.PrintSummary(os.Stdout, results, elapsed, color)
 	}
 	if cancelled {
-		fmt.Println("Run cancelled.")
+		fmt.Println(ui.Paint(color, ui.Yellow, "Run cancelled."))
 		return &exitError{code: 130}
 	}
 	fmt.Println()
 	fmt.Println("Versions")
 	runner.PrintVersionsContext(ctx, func(s string) { fmt.Println(s) })
 	if ctx.Err() != nil {
-		fmt.Println("Run cancelled.")
+		fmt.Println(ui.Paint(color, ui.Yellow, "Run cancelled."))
 		return &exitError{code: 130}
 	}
 	if fail > 0 {
@@ -308,6 +310,7 @@ func NewRoot(version string) *cobra.Command {
 	root.Flags().String("only", "", "Run only these comma-separated updater labels")
 	root.Flags().String("skip", "", "Skip these comma-separated updater labels")
 	root.Flags().Bool("plain", false, "Disable the inline progress dashboard")
+	root.Flags().String("color", "auto", "Colorize output: auto, always, or never")
 	root.Flags().BoolVar(&uninstallAgent, "uninstall-agent", false, "Remove a previously installed scheduler")
 	v = config.NewViper(root)
 	root.AddCommand(newUpdateCommand(version))
