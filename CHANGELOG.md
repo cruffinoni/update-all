@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.0.2] - 2026-12-12
+
+### Added
+- Colorized results in the final report: successes green, failures red, cancelled jobs yellow. `--color auto|always|never` (env `UPDATE_ALL_COLOR`) controls it; `auto` honors `NO_COLOR`, `TERM=dumb`, and `CI`.
+- Dashboard job rows right-align the pid and a compact silence marker (`⏸ 34s`), shown only while the job has gone quiet, so metadata no longer reads as command output.
+
+### Changed
+- Long dashboard commands are elided at word and path boundaries instead of being cut mid-token, and metadata yields to the command on narrow terminals.
+
+### Fixed
+- Repeated brew upgrade counts are deduplicated in the report summary instead of being listed once per command.
+
 ## [3.0.1] - 2026-12-11
 
 ### Added
