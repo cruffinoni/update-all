@@ -112,6 +112,9 @@ func TestScreenDashboard(t *testing.T) {
 	cmd := exec.Command(screen, "-L", "-Logfile", logfile, "-dmS", name, wrapper)
 	cmd.Env = env
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if os.Getenv("SMOKE_REQUIRE_MULTIPLEXERS") == "" && strings.Contains(string(out), "Unknown option Logfile") {
+			t.Skipf("screen does not support -Logfile: %s", out)
+		}
 		t.Fatalf("start screen session: %v\n%s", err, out)
 	}
 	t.Cleanup(func() {

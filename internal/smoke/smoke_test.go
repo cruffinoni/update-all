@@ -36,7 +36,7 @@ case "$1" in
       lines) i=0; while [ "$i" -lt 7 ]; do echo "line $i"; i=$((i+1)); done; sleep 0.3 ;;
       ansi) printf '\033[31mred\033[0m\007\n'; sleep 0.3 ;;
       slow) sleep 30 ;;
-      silent) sleep 11; echo "quiet done" ;;
+      silent) if [ ! -f "$HOME/.brew-silent" ]; then : > "$HOME/.brew-silent"; sleep 11; fi; echo "quiet done" ;;
       huge) i=0; while [ "$i" -lt 5000 ]; do echo "line $i"; i=$((i+1)); done; sleep 0.5 ;;
       *) sleep 0.2; echo "foo 1.0 -> 1.1" ;;
     esac
@@ -598,7 +598,7 @@ func TestSudoSuccess(t *testing.T) {
 	res := runCLI(t, runConfig{
 		args:    []string{"--only", "TAILSCALE"},
 		tools:   tools,
-		markers: []string{"Password:"},
+		markers: []string{"sudo password:"},
 		input:   "secret\n",
 		timeout: 10 * time.Second,
 	})
@@ -615,7 +615,7 @@ func TestSudoFailure(t *testing.T) {
 	res := runCLI(t, runConfig{
 		args:    []string{"--only", "TAILSCALE"},
 		tools:   tools,
-		markers: []string{"Password:"},
+		markers: []string{"sudo password:"},
 		input:   "wrong\n",
 		timeout: 10 * time.Second,
 	})
@@ -633,7 +633,7 @@ func TestSudoPasswordRedaction(t *testing.T) {
 		args:    []string{"--only", "TAILSCALE", "--plain"},
 		tools:   tools,
 		env:     map[string]string{"SMOKE_SUDO_ECHO": "1"},
-		markers: []string{"Password:"},
+		markers: []string{"sudo password:"},
 		input:   "secret\n",
 		timeout: 10 * time.Second,
 	})
@@ -651,7 +651,7 @@ func TestSudoReprompt(t *testing.T) {
 		args:    []string{"--only", "TAILSCALE"},
 		tools:   tools,
 		env:     map[string]string{"SMOKE_SUDO_REPROMPT": "1"},
-		markers: []string{"Password:"},
+		markers: []string{"sudo password:"},
 		input:   "wrong\nsecret\n",
 		timeout: 10 * time.Second,
 	})
@@ -709,7 +709,7 @@ func TestOSLinux(t *testing.T) {
 	res := runCLI(t, runConfig{
 		args:    []string{"--os", "--only", "APT"},
 		tools:   tools,
-		markers: []string{"Password:"},
+		markers: []string{"sudo password:"},
 		input:   "secret\n",
 		timeout: 10 * time.Second,
 	})
@@ -739,7 +739,7 @@ func TestCancelDuringSudoPrompt(t *testing.T) {
 	res := runCLI(t, runConfig{
 		args:    []string{"--only", "TAILSCALE"},
 		tools:   tools,
-		markers: []string{"Password:"},
+		markers: []string{"sudo password:"},
 		signal:  os.Interrupt,
 		timeout: 10 * time.Second,
 	})
