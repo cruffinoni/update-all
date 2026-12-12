@@ -172,6 +172,14 @@ func TestVerifySudoWithFakeSudo(t *testing.T) {
 			if err := os.WriteFile(sudo, []byte("#!/bin/sh\n"+tc.body+"\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
+			home := t.TempDir()
+			profile := "export PATH=\"" + dir + ":/usr/bin:/bin:/usr/sbin:/sbin\"\n"
+			for _, name := range []string{".bash_profile", ".profile"} {
+				if err := os.WriteFile(filepath.Join(home, name), []byte(profile), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("HOME", home)
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			err := VerifySudo(&Broker{prompt: func(string) (string, error) { return "secret", nil }}, func(string) {})
 			if tc.wantErr == "" {
