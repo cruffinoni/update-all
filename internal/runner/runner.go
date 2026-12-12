@@ -434,15 +434,24 @@ func Execute(u updater.Updater, broker *Broker, emit func(string)) Result {
 	}))
 }
 
-// Active returns the updaters whose availability check passes.
-func Active(updaters []updater.Updater) []updater.Updater {
+// ActiveContext returns the updaters whose availability check passes before
+// ctx is cancelled.
+func ActiveContext(ctx context.Context, updaters []updater.Updater) []updater.Updater {
 	var active []updater.Updater
 	for _, u := range updaters {
-		if u.Check() {
+		if ctx.Err() != nil {
+			break
+		}
+		if u.Check(ctx) {
 			active = append(active, u)
 		}
 	}
 	return active
+}
+
+// Active returns the updaters whose availability check passes.
+func Active(updaters []updater.Updater) []updater.Updater {
+	return ActiveContext(context.Background(), updaters)
 }
 
 // RunSequentialContext executes active sequential updaters in order.
@@ -696,7 +705,7 @@ func PrintVersionsContext(ctx context.Context, emit func(string)) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !spec.Available() {
+		if !spec.AvailableContext(ctx) {
 			continue
 		}
 		line, timedOut, err := versionLine(ctx, spec)

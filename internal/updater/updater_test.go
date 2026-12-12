@@ -1,10 +1,88 @@
 package updater
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
+
+// fakeBash installs a fake bash at the front of PATH for probe tests.
+func fakeBash(t *testing.T, body string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bash")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestLoginShellProbeHonorsContext(t *testing.T) {
+	fakeBash(t, "sleep 30")
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	if (Spec{Executable: "npm", LoginShell: true}).AvailableContext(ctx) {
+		t.Fatal("blocked login shell reported available")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("probe took %s, want a bounded return", elapsed)
+	}
+}
+
+func TestLoginShellProbeHonorsCancellation(t *testing.T) {
+	fakeBash(t, "sleep 30")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	start := time.Now()
+	if (Spec{Executable: "npm", LoginShell: true}).AvailableContext(ctx) {
+		t.Fatal("cancelled login shell reported available")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("probe took %s after cancellation", elapsed)
+	}
+}
+
+func TestLoginShellProbeKillsChildren(t *testing.T) {
+	fakeBash(t, "sleep 30 &\nwait")
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	if (Spec{Executable: "npm", LoginShell: true}).AvailableContext(ctx) {
+		t.Fatal("blocked login shell with child reported available")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("probe took %s with an inherited child", elapsed)
+	}
+}
+
+func TestLoginShellProbeSucceeds(t *testing.T) {
+	fakeBash(t, "exit 0")
+	if !(Spec{Executable: "npm", LoginShell: true}).AvailableContext(t.Context()) {
+		t.Fatal("successful login shell probe reported unavailable")
+	}
+}
+
+func TestYarnProbeBoundsAndDetectsV1(t *testing.T) {
+	fakeBash(t, "sleep 30")
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if yarnV1Present(ctx) {
+		t.Fatal("blocked yarn probe reported version 1")
+	}
+
+	fakeBash(t, "echo 1.22.0")
+	if !yarnV1Present(t.Context()) {
+		t.Fatal("yarn 1 probe did not detect version 1")
+	}
+}
 
 func TestCatalogLabelsAndExecutionPasses(t *testing.T) {
 	all := All()

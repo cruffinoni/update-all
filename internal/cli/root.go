@@ -149,7 +149,10 @@ func run(ctx context.Context, options config.Options, version string) error {
 	var sequential, parallel []updater.Updater
 	needsSudo := false
 	for _, u := range selected {
-		if !u.Check() {
+		if ctx.Err() != nil {
+			break
+		}
+		if !u.Check(ctx) {
 			continue
 		}
 		if u.Sequential {
@@ -161,6 +164,10 @@ func run(ctx context.Context, options config.Options, version string) error {
 			needsSudo = true
 		}
 	}
+	if ctx.Err() != nil {
+		fmt.Println(ui.Paint(color, ui.Yellow, "Run cancelled."))
+		return &exitError{code: 130}
+	}
 	var osUpdater *updater.Updater
 	if options.OS {
 		key := "apt"
@@ -168,8 +175,8 @@ func run(ctx context.Context, options config.Options, version string) error {
 			key = "softwareupdate"
 		}
 		commands, supported := runner.OSCommands()
-		if supported && updater.Available(key) {
-			u := updater.Updater{Label: "OS", Description: "system updates", Commands: commands, Check: func() bool { return true }, Sequential: true, NeedsSudo: true, ErrorLines: 20}
+		if supported && updater.AvailableContext(ctx, key) {
+			u := updater.Updater{Label: "OS", Description: "system updates", Commands: commands, Check: func(context.Context) bool { return true }, Sequential: true, NeedsSudo: true, ErrorLines: 20}
 			osUpdater = &u
 			needsSudo = true
 		}
