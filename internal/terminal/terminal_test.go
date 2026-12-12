@@ -33,7 +33,7 @@ func TestReadLineReturnsSecretInput(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	got, err := readLine(ctx, fd, slave, true)
+	got, err := readLine(ctx, fd, slave, "", true)
 	if err != nil {
 		t.Fatalf("readLine() error = %v", err)
 	}
@@ -54,7 +54,7 @@ func TestReadLineCancellationRestoresEcho(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if _, err := readLine(ctx, fd, os.Stderr, true); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := readLine(ctx, fd, os.Stderr, "", true); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("readLine() error = %v, want context.DeadlineExceeded", err)
 	}
 

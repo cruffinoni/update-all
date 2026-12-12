@@ -70,8 +70,8 @@ func Restore() {
 }
 
 // readLine is the testable core of ReadLine. fd must reference a terminal and
-// out receives the prompt newline after secret input.
-func readLine(ctx context.Context, fd int, out io.Writer, secret bool) (string, error) {
+// out receives the prompt and, after secret input, the terminating newline.
+func readLine(ctx context.Context, fd int, out io.Writer, prompt string, secret bool) (string, error) {
 	previous, err := unix.IoctlGetTermios(fd, ioctlReadTermios)
 	if err != nil {
 		return "", fmt.Errorf("read terminal state: %w", err)
@@ -87,6 +87,7 @@ func readLine(ctx context.Context, fd int, out io.Writer, secret bool) (string, 
 		defer unregister()
 		defer restore()
 	}
+	fmt.Fprint(out, prompt)
 	if err := unix.SetNonblock(fd, true); err != nil {
 		return "", fmt.Errorf("set terminal nonblocking: %w", err)
 	}
@@ -137,6 +138,5 @@ func ReadLine(ctx context.Context, prompt string, secret bool) (string, error) {
 	}
 	defer tty.Close()
 
-	fmt.Fprint(tty, prompt)
-	return readLine(ctx, int(tty.Fd()), tty, secret)
+	return readLine(ctx, int(tty.Fd()), tty, prompt, secret)
 }
