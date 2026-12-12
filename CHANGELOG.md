@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- Report slow pre-flight tool probes with a transient status line and a one-line availability summary on interactive terminals; timed-out and failed probes print warnings on stderr.
+
+### Fixed
+- Availability checks now return a reason (not installed, timed out, or failed) instead of a boolean, so timeouts and probe failures are reported instead of silently skipping tools.
+
 ## [3.0.3] - 2026-12-12
 
 ### Added

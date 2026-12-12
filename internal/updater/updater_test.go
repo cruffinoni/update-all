@@ -2,6 +2,7 @@ package updater
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -74,13 +75,13 @@ func TestYarnProbeBoundsAndDetectsV1(t *testing.T) {
 	fakeBash(t, "sleep 30")
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
-	if yarnV1Present(ctx) {
+	if err := yarnV1Present(ctx); err == nil {
 		t.Fatal("blocked yarn probe reported version 1")
 	}
 
 	fakeBash(t, "echo 1.22.0")
-	if !yarnV1Present(t.Context()) {
-		t.Fatal("yarn 1 probe did not detect version 1")
+	if err := yarnV1Present(t.Context()); err != nil {
+		t.Fatalf("yarn 1 probe did not detect version 1: %v", err)
 	}
 }
 
@@ -129,4 +130,37 @@ func TestHermesUpdaterRunsWithoutSudo(t *testing.T) {
 		return
 	}
 	t.Fatal("Hermes updater not found")
+}
+
+func TestCheckReportsUnavailable(t *testing.T) {
+	if err := (Spec{Executable: "update-all-no-such-tool"}).Check(t.Context()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Check() error = %v, want ErrUnavailable", err)
+	}
+}
+
+func TestCheckReportsPlatformMismatch(t *testing.T) {
+	spec := Spec{Executable: "mas", Platforms: []string{"plan9"}}
+	if err := spec.Check(t.Context()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Check() error = %v, want ErrUnavailable", err)
+	}
+}
+
+func TestCheckReportsProbeTimeout(t *testing.T) {
+	fakeBash(t, "sleep 30")
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	if err := (Spec{Executable: "npm", LoginShell: true}).Check(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Check() error = %v, want DeadlineExceeded", err)
+	}
+}
+
+func TestCheckReportsCancellation(t *testing.T) {
+	fakeBash(t, "sleep 30")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if err := (Spec{Executable: "npm", LoginShell: true}).Check(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Check() error = %v, want Canceled", err)
+	}
 }

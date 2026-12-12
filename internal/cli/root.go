@@ -16,6 +16,7 @@ import (
 	"github.com/cruffinoni/update-all/internal/agent"
 	"github.com/cruffinoni/update-all/internal/config"
 	"github.com/cruffinoni/update-all/internal/dashboard"
+	"github.com/cruffinoni/update-all/internal/preflight"
 	"github.com/cruffinoni/update-all/internal/runner"
 	"github.com/cruffinoni/update-all/internal/selfupdate"
 	"github.com/cruffinoni/update-all/internal/terminal"
@@ -146,15 +147,11 @@ func run(ctx context.Context, options config.Options, version string) error {
 	}
 	all := updater.All()
 	selected := filter(all, options)
+	status := preflight.NewReporter(os.Stderr, !options.Plain && ui.Interactive(os.Stderr), ui.Enabled(ui.ParseColor(options.Color), os.Stderr))
+	available := preflight.Select(ctx, selected, status)
 	var sequential, parallel []updater.Updater
 	needsSudo := false
-	for _, u := range selected {
-		if ctx.Err() != nil {
-			break
-		}
-		if !u.Check(ctx) {
-			continue
-		}
+	for _, u := range available {
 		if u.Sequential {
 			sequential = append(sequential, u)
 		} else {
@@ -176,7 +173,7 @@ func run(ctx context.Context, options config.Options, version string) error {
 		}
 		commands, supported := runner.OSCommands()
 		if supported && updater.AvailableContext(ctx, key) {
-			u := updater.Updater{Label: "OS", Description: "system updates", Commands: commands, Check: func(context.Context) bool { return true }, Sequential: true, NeedsSudo: true, ErrorLines: 20}
+			u := updater.Updater{Label: "OS", Description: "system updates", Commands: commands, Check: func(context.Context) error { return nil }, Sequential: true, NeedsSudo: true, ErrorLines: 20}
 			osUpdater = &u
 			needsSudo = true
 		}

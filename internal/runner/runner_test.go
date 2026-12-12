@@ -16,7 +16,7 @@ import (
 )
 
 func TestExecuteCapturesCommandOutputAndExitCode(t *testing.T) {
-	u := updater.Updater{Label: "TEST", Description: "fixture", Commands: []string{"printf 'hello\\n'"}, Check: func(context.Context) bool { return true }, ErrorLines: 3}
+	u := updater.Updater{Label: "TEST", Description: "fixture", Commands: []string{"printf 'hello\\n'"}, Check: func(context.Context) error { return nil }, ErrorLines: 3}
 	var lines []string
 	got := Execute(u, &Broker{}, func(line string) { lines = append(lines, line) })
 	if !got.Succeeded || got.ExitCode != 0 {
@@ -28,7 +28,7 @@ func TestExecuteCapturesCommandOutputAndExitCode(t *testing.T) {
 }
 
 func TestExecuteKeepsFirstNonzeroStatus(t *testing.T) {
-	u := updater.Updater{Label: "TEST", Commands: []string{"exit 4", "exit 9"}, Check: func(context.Context) bool { return true }}
+	u := updater.Updater{Label: "TEST", Commands: []string{"exit 4", "exit 9"}, Check: func(context.Context) error { return nil }}
 	got := Execute(u, &Broker{}, func(string) {})
 	if got.ExitCode != 4 {
 		t.Fatalf("exit code = %d, want first failure 4", got.ExitCode)
@@ -36,7 +36,7 @@ func TestExecuteKeepsFirstNonzeroStatus(t *testing.T) {
 }
 
 func TestExecuteAutoAnswersInteractivePrompt(t *testing.T) {
-	u := updater.Updater{Label: "BREW", Commands: []string{`printf 'Proceed? [Y/n]'; read answer; printf 'answer=%s\\n' "$answer"`}, Check: func(context.Context) bool { return true }, AutoAnswer: true}
+	u := updater.Updater{Label: "BREW", Commands: []string{`printf 'Proceed? [Y/n]'; read answer; printf 'answer=%s\\n' "$answer"`}, Check: func(context.Context) error { return nil }, AutoAnswer: true}
 	got := Execute(u, &Broker{}, func(string) {})
 	if !got.Succeeded {
 		t.Fatalf("command failed: %+v", got)
@@ -55,7 +55,7 @@ func TestExecuteSendsCachedSudoPassword(t *testing.T) {
 		Label:     "SUDO",
 		NeedsSudo: true,
 		Commands:  []string{`printf 'Password: '; IFS= read -r pw; printf '\nreceived:%s\n' "$pw"`},
-		Check:     func(context.Context) bool { return true },
+		Check:     func(context.Context) error { return nil },
 	}
 	got := Execute(u, broker, func(string) {})
 	if !got.Succeeded {

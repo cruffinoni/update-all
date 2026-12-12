@@ -47,3 +47,14 @@ func TestPaint(t *testing.T) {
 		t.Fatalf("Paint(empty) = %q, want empty", got)
 	}
 }
+
+func TestInteractiveRejectsNonTerminal(t *testing.T) {
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if Interactive(f) {
+		t.Error("Interactive enabled a non-terminal")
+	}
+}

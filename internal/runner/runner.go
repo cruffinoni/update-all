@@ -442,7 +442,7 @@ func ActiveContext(ctx context.Context, updaters []updater.Updater) []updater.Up
 		if ctx.Err() != nil {
 			break
 		}
-		if u.Check(ctx) {
+		if u.Check(ctx) == nil {
 			active = append(active, u)
 		}
 	}
