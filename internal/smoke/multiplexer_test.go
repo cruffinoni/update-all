@@ -33,6 +33,7 @@ func multiplexerWrapper(t *testing.T, tools map[string]string) string {
 	bin := buildCLI(t)
 	fake := fakeBin(t, tools)
 	home := t.TempDir()
+	writeShellProfiles(t, home, fake)
 	script := fmt.Sprintf(`#!/bin/sh
 PATH=%s:$PATH
 export PATH

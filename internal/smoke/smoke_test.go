@@ -151,6 +151,18 @@ func fakeBin(t *testing.T, tools map[string]string) string {
 	return dir
 }
 
+// writeShellProfiles makes login shells keep the fake tool directory first.
+// macOS /etc/profile rebuilds PATH, which would otherwise hide the fixtures.
+func writeShellProfiles(t *testing.T, home, fakeBinPath string) {
+	t.Helper()
+	profile := "export PATH=\"" + fakeBinPath + ":$PATH\"\n"
+	for _, name := range []string{".bash_profile", ".profile"} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte(profile), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+}
+
 func baseEnv(fakeBinPath, home string) map[string]string {
 	return map[string]string{
 		"PATH":                      fakeBinPath + string(os.PathListSeparator) + os.Getenv("PATH"),
@@ -267,6 +279,7 @@ func runCLI(t *testing.T, cfg runConfig) runResult {
 	bin := buildCLI(t)
 	fake := fakeBin(t, cfg.tools)
 	home := t.TempDir()
+	writeShellProfiles(t, home, fake)
 	env := baseEnv(fake, home)
 	for key, value := range cfg.env {
 		env[key] = value
