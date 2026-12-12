@@ -2,6 +2,7 @@
 package updater
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -10,7 +11,12 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
+
+// probeTimeout bounds shell-based availability and version probes.
+const probeTimeout = 5 * time.Second
 
 // Spec describes how to detect a tool and read its version.
 type Spec struct {
@@ -26,7 +32,7 @@ type Updater struct {
 	Label       string
 	Description string
 	Commands    []string
-	Check       func() bool
+	Check       func(context.Context) bool
 	Sequential  bool
 	RequiresOS  bool
 	NeedsSudo   bool
@@ -54,15 +60,32 @@ func shellPrefix() string {
 	return `export NVM_DIR="$HOME/.nvm"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1; `
 }
 
+// shellCommand builds a login-shell command whose process group is killed when
+// ctx is cancelled, including children that outlive the shell.
+func shellCommand(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "bash", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 200 * time.Millisecond
+	return cmd
+}
+
 // loginShellAvailable reports whether name resolves inside a login shell.
-func loginShellAvailable(name string) bool {
-	cmd := exec.Command("bash", "-lc", "export NVM_DIR=\"$HOME/.nvm\"; [ -s \"$NVM_DIR/nvm.sh\" ] && . \"$NVM_DIR/nvm.sh\" >/dev/null 2>&1; command -v \"$1\"", "update-all", name)
+func loginShellAvailable(ctx context.Context, name string) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	cmd := shellCommand(probeCtx, "-lc", "export NVM_DIR=\"$HOME/.nvm\"; [ -s \"$NVM_DIR/nvm.sh\" ] && . \"$NVM_DIR/nvm.sh\" >/dev/null 2>&1; command -v \"$1\"", "update-all", name)
 	return cmd.Run() == nil
 }
 
-// Available reports whether the spec's executable exists on the current
-// platform.
-func (s Spec) Available() bool {
+// AvailableContext reports whether the spec's executable exists on the current
+// platform, bounding shell probes with ctx.
+func (s Spec) AvailableContext(ctx context.Context) bool {
 	if len(s.Platforms) > 0 {
 		ok := false
 		for _, platform := range s.Platforms {
@@ -75,16 +98,27 @@ func (s Spec) Available() bool {
 		}
 	}
 	if s.LoginShell {
-		return loginShellAvailable(s.Executable)
+		return loginShellAvailable(ctx, s.Executable)
 	}
 	_, err := exec.LookPath(s.Executable)
 	return err == nil
 }
 
+// Available reports whether the spec's executable exists.
+func (s Spec) Available() bool {
+	return s.AvailableContext(context.Background())
+}
+
+// AvailableContext reports whether the named tool from the catalog is
+// installed, bounding shell probes with ctx.
+func AvailableContext(ctx context.Context, name string) bool {
+	spec, ok := commandSpecs[name]
+	return ok && spec.AvailableContext(ctx)
+}
+
 // Available reports whether the named tool from the catalog is installed.
 func Available(name string) bool {
-	spec, ok := commandSpecs[name]
-	return ok && spec.Available()
+	return AvailableContext(context.Background(), name)
 }
 
 // brewCommands returns the Homebrew update commands for the current platform.
@@ -97,16 +131,19 @@ func brewCommands() []string {
 }
 
 // yarnV1Present reports whether the installed Yarn is version 1.
-func yarnV1Present() bool {
-	if !commandSpecs["yarn"].Available() {
+func yarnV1Present(ctx context.Context) bool {
+	if !commandSpecs["yarn"].AvailableContext(ctx) {
 		return false
 	}
-	cmd := exec.Command("bash", "-lc", shellPrefix()+"yarn --version")
-	out, err := cmd.Output()
-	if err != nil {
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	cmd := shellCommand(probeCtx, "-lc", shellPrefix()+"yarn --version")
+	var output bytes.Buffer
+	cmd.Stdout = &output
+	if err := cmd.Run(); err != nil {
 		return false
 	}
-	parts := strings.Split(strings.TrimSpace(string(out)), ".")
+	parts := strings.Split(strings.TrimSpace(output.String()), ".")
 	major, err := strconv.Atoi(parts[0])
 	return err == nil && major == 1
 }
@@ -114,23 +151,23 @@ func yarnV1Present() bool {
 // All returns the updater catalog in execution order.
 func All() []Updater {
 	return []Updater{
-		{Label: "BREW", Description: "Homebrew formulae & casks", Check: commandSpecs["brew"].Available, Sequential: true, Commands: brewCommands(), ErrorLines: 30, AutoAnswer: true},
-		{Label: "APT", Description: "APT system packages", Check: commandSpecs["apt"].Available, Sequential: true, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo apt update", "sudo apt full-upgrade -y", "sudo apt autoremove -y", "sudo apt clean"}, ErrorLines: 20},
-		{Label: "SNAP", Description: "Snap packages", Check: commandSpecs["snap"].Available, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo snap refresh"}, ErrorLines: 15},
-		{Label: "FLATPAK", Description: "Flatpak packages", Check: commandSpecs["flatpak"].Available, Commands: []string{"flatpak update -y"}, ErrorLines: 15},
-		{Label: "MAS", Description: "Mac App Store", Check: commandSpecs["mas"].Available, Commands: []string{"mas upgrade"}, ErrorLines: 10},
-		{Label: "NPM", Description: "npm global packages", Check: commandSpecs["npm"].Available, Commands: []string{shellPrefix() + "npm update -g"}, ErrorLines: 20},
-		{Label: "PNPM", Description: "pnpm global packages", Check: commandSpecs["pnpm"].Available, Commands: []string{shellPrefix() + "pnpm update -g"}, ErrorLines: 10},
+		{Label: "BREW", Description: "Homebrew formulae & casks", Check: commandSpecs["brew"].AvailableContext, Sequential: true, Commands: brewCommands(), ErrorLines: 30, AutoAnswer: true},
+		{Label: "APT", Description: "APT system packages", Check: commandSpecs["apt"].AvailableContext, Sequential: true, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo apt update", "sudo apt full-upgrade -y", "sudo apt autoremove -y", "sudo apt clean"}, ErrorLines: 20},
+		{Label: "SNAP", Description: "Snap packages", Check: commandSpecs["snap"].AvailableContext, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo snap refresh"}, ErrorLines: 15},
+		{Label: "FLATPAK", Description: "Flatpak packages", Check: commandSpecs["flatpak"].AvailableContext, Commands: []string{"flatpak update -y"}, ErrorLines: 15},
+		{Label: "MAS", Description: "Mac App Store", Check: commandSpecs["mas"].AvailableContext, Commands: []string{"mas upgrade"}, ErrorLines: 10},
+		{Label: "NPM", Description: "npm global packages", Check: commandSpecs["npm"].AvailableContext, Commands: []string{shellPrefix() + "npm update -g"}, ErrorLines: 20},
+		{Label: "PNPM", Description: "pnpm global packages", Check: commandSpecs["pnpm"].AvailableContext, Commands: []string{shellPrefix() + "pnpm update -g"}, ErrorLines: 10},
 		{Label: "YARN", Description: "Yarn global packages", Check: yarnV1Present, Commands: []string{shellPrefix() + "yarn global upgrade"}, ErrorLines: 15},
-		{Label: "PIPX", Description: "pipx packages", Check: commandSpecs["pipx"].Available, Commands: []string{"pipx upgrade-all --include-injected"}, ErrorLines: 25},
-		{Label: "RUST", Description: "Rust toolchain (rustup)", Check: commandSpecs["rustup"].Available, Commands: []string{"rustup self update && rustup update"}, ErrorLines: 15},
-		{Label: "CARGO", Description: "Cargo-installed binaries", Check: commandSpecs["cargo-install-update"].Available, Commands: []string{"cargo install-update -a"}, ErrorLines: 30},
-		{Label: "ASDF", Description: "asdf plugins", Check: commandSpecs["asdf"].Available, Commands: []string{"asdf update && asdf plugin-update --all"}, ErrorLines: 15},
-		{Label: "MISE", Description: "mise toolchain", Check: commandSpecs["mise"].Available, Commands: []string{"mise self-update -y && mise upgrade -y"}, ErrorLines: 10},
-		{Label: "TAILSCALE", Description: "Tailscale", Check: commandSpecs["tailscale"].Available, NeedsSudo: true, Commands: []string{"sudo tailscale update"}, ErrorLines: 15},
-		{Label: "HERMES", Description: "Hermes Agent CLI", Check: commandSpecs["hermes"].Available, Commands: []string{"hermes update"}, ErrorLines: 15},
-		{Label: "CLAUDE", Description: "Claude CLI", Check: commandSpecs["claude"].Available, Commands: []string{"claude update"}, ErrorLines: 10},
-		{Label: "OMZ", Description: "Oh My Zsh", Check: func() bool {
+		{Label: "PIPX", Description: "pipx packages", Check: commandSpecs["pipx"].AvailableContext, Commands: []string{"pipx upgrade-all --include-injected"}, ErrorLines: 25},
+		{Label: "RUST", Description: "Rust toolchain (rustup)", Check: commandSpecs["rustup"].AvailableContext, Commands: []string{"rustup self update && rustup update"}, ErrorLines: 15},
+		{Label: "CARGO", Description: "Cargo-installed binaries", Check: commandSpecs["cargo-install-update"].AvailableContext, Commands: []string{"cargo install-update -a"}, ErrorLines: 30},
+		{Label: "ASDF", Description: "asdf plugins", Check: commandSpecs["asdf"].AvailableContext, Commands: []string{"asdf update && asdf plugin-update --all"}, ErrorLines: 15},
+		{Label: "MISE", Description: "mise toolchain", Check: commandSpecs["mise"].AvailableContext, Commands: []string{"mise self-update -y && mise upgrade -y"}, ErrorLines: 10},
+		{Label: "TAILSCALE", Description: "Tailscale", Check: commandSpecs["tailscale"].AvailableContext, NeedsSudo: true, Commands: []string{"sudo tailscale update"}, ErrorLines: 15},
+		{Label: "HERMES", Description: "Hermes Agent CLI", Check: commandSpecs["hermes"].AvailableContext, Commands: []string{"hermes update"}, ErrorLines: 15},
+		{Label: "CLAUDE", Description: "Claude CLI", Check: commandSpecs["claude"].AvailableContext, Commands: []string{"claude update"}, ErrorLines: 10},
+		{Label: "OMZ", Description: "Oh My Zsh", Check: func(context.Context) bool {
 			home, _ := os.UserHomeDir()
 			info, err := os.Stat(filepath.Join(home, ".oh-my-zsh"))
 			return err == nil && info.IsDir()
@@ -147,7 +184,7 @@ func VersionSpecs() []Spec {
 func (s Spec) VersionCommandContext(ctx context.Context) *exec.Cmd {
 	args := append([]string{s.Executable}, s.VersionArgs...)
 	if s.LoginShell {
-		return exec.CommandContext(ctx, "bash", "-lc", shellPrefix()+strings.Join(args, " "))
+		return shellCommand(ctx, "-lc", shellPrefix()+strings.Join(args, " "))
 	}
 	return exec.CommandContext(ctx, args[0], args[1:]...)
 }

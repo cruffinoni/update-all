@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/cruffinoni/update-all/internal/dashboard"
 	"github.com/cruffinoni/update-all/internal/runner"
 	"github.com/cruffinoni/update-all/internal/selfupdate"
+	"github.com/cruffinoni/update-all/internal/terminal"
 	"github.com/cruffinoni/update-all/internal/ui"
 	"github.com/cruffinoni/update-all/internal/updater"
 	"github.com/spf13/cobra"
@@ -60,13 +62,22 @@ func filter(all []updater.Updater, options config.Options) []updater.Updater {
 	return out
 }
 
-// interruptContext cancels ctx on the first interrupt and restores the cursor
-// before a second interrupt terminates the process.
+// interruptContext cancels ctx on the first SIGINT, SIGTERM, or SIGHUP. A
+// second signal restores the terminal and exits immediately.
 func interruptContext(parent context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)
 	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, os.Interrupt)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	done := make(chan struct{})
+	var once sync.Once
 	var group errgroup.Group
+	stop := func() {
+		once.Do(func() {
+			close(done)
+			cancel()
+		})
+		_ = group.Wait()
+	}
 	group.Go(func() error {
 		select {
 		case <-ctx.Done():
@@ -75,12 +86,17 @@ func interruptContext(parent context.Context) (context.Context, context.CancelFu
 		case <-signals:
 		}
 		cancel()
-		<-signals
-		fmt.Fprint(os.Stdout, "\x1b[?25h\n")
-		os.Exit(130)
+		select {
+		case <-done:
+			signal.Stop(signals)
+		case <-signals:
+			terminal.Restore()
+			fmt.Fprint(os.Stdout, "\x1b[?25h\n")
+			os.Exit(130)
+		}
 		return nil
 	})
-	return ctx, cancel
+	return ctx, stop
 }
 
 // run executes the selected updaters and prints the failure, summary, and
@@ -133,7 +149,10 @@ func run(ctx context.Context, options config.Options, version string) error {
 	var sequential, parallel []updater.Updater
 	needsSudo := false
 	for _, u := range selected {
-		if !u.Check() {
+		if ctx.Err() != nil {
+			break
+		}
+		if !u.Check(ctx) {
 			continue
 		}
 		if u.Sequential {
@@ -145,6 +164,10 @@ func run(ctx context.Context, options config.Options, version string) error {
 			needsSudo = true
 		}
 	}
+	if ctx.Err() != nil {
+		fmt.Println(ui.Paint(color, ui.Yellow, "Run cancelled."))
+		return &exitError{code: 130}
+	}
 	var osUpdater *updater.Updater
 	if options.OS {
 		key := "apt"
@@ -152,8 +175,8 @@ func run(ctx context.Context, options config.Options, version string) error {
 			key = "softwareupdate"
 		}
 		commands, supported := runner.OSCommands()
-		if supported && updater.Available(key) {
-			u := updater.Updater{Label: "OS", Description: "system updates", Commands: commands, Check: func() bool { return true }, Sequential: true, NeedsSudo: true, ErrorLines: 20}
+		if supported && updater.AvailableContext(ctx, key) {
+			u := updater.Updater{Label: "OS", Description: "system updates", Commands: commands, Check: func(context.Context) bool { return true }, Sequential: true, NeedsSudo: true, ErrorLines: 20}
 			osUpdater = &u
 			needsSudo = true
 		}
@@ -267,17 +290,23 @@ func run(ctx context.Context, options config.Options, version string) error {
 	return nil
 }
 
+// updateSelf is replaced by tests to exercise the update command without a
+// live GitHub release.
+var updateSelf = selfupdate.Update
+
 func newUpdateCommand(version string) *cobra.Command {
 	return &cobra.Command{Use: "update", Short: "Update update-all from GitHub Releases", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
-		updated, err := selfupdate.Update(cmd.Context(), version)
+		ctx, cancel := interruptContext(cmd.Context())
+		defer cancel()
+		updated, err := updateSelf(ctx, version)
 		if err != nil {
 			return err
 		}
 		if !updated {
-			fmt.Println("update-all is already up to date.")
+			fmt.Fprintln(cmd.OutOrStdout(), "update-all is already up to date.")
 			return nil
 		}
-		fmt.Println("update-all updated successfully.")
+		fmt.Fprintln(cmd.OutOrStdout(), "update-all updated successfully.")
 		return nil
 	}}
 }

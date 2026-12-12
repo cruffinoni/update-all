@@ -4,8 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -106,7 +108,7 @@ func interactiveForTest(t *testing.T) {
 	t.Cleanup(func() { interactive = previous })
 }
 
-func usePrompt(t *testing.T, fn func(latest, current string) bool) {
+func usePrompt(t *testing.T, fn func(context.Context, string, string) (bool, error)) {
 	t.Helper()
 	previous := prompt
 	prompt = fn
@@ -190,8 +192,47 @@ func TestUpdateNoRelease(t *testing.T) {
 	t.Cleanup(server.Close)
 	useUpdater(t, newTestUpdater(t, server, executable, platform))
 
-	if _, err := Update(t.Context(), "3.0.0"); err == nil {
-		t.Fatal("Update() accepted a repository without releases")
+	_, err := Update(t.Context(), "3.0.0")
+	if !errors.Is(err, release.ErrNoRelease) {
+		t.Fatalf("Update() error = %v, want release.ErrNoRelease", err)
+	}
+}
+
+func TestUpdateRejectsArchiveDownloadFailure(t *testing.T) {
+	platform := release.CurrentPlatform()
+	executable := writeExecutable(t, "old")
+	version := mustVersion(t, "3.0.1")
+	archiveName, err := release.ArchiveName(Binary, version, platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, sum := testArchive(t, platform, "new")
+	prefix := "/" + Repo
+	mux := http.NewServeMux()
+	mux.HandleFunc(prefix+"/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", prefix+"/releases/tag/v3.0.1")
+		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc(prefix+"/releases/download/v3.0.1/checksums.txt", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "%s  %s\n", sum, archiveName)
+	})
+	mux.HandleFunc(prefix+"/releases/download/v3.0.1/"+archiveName, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	useUpdater(t, newTestUpdater(t, server, executable, platform))
+
+	_, err = Update(t.Context(), "3.0.0")
+	if err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("Update() error = %v, want a download failure", err)
+	}
+	content, readErr := os.ReadFile(executable)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(content) != "old" {
+		t.Fatalf("executable content = %q, want old", content)
 	}
 }
 
@@ -211,11 +252,11 @@ func TestUpdateDevelopmentBuild(t *testing.T) {
 func TestAskUpdateAccepts(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	interactiveForTest(t)
-	usePrompt(t, func(latest, current string) bool {
+	usePrompt(t, func(_ context.Context, latest, current string) (bool, error) {
 		if latest != "3.0.1" || current != "3.0.0" {
 			t.Fatalf("prompt(%q, %q)", latest, current)
 		}
-		return true
+		return true, nil
 	})
 	platform := release.CurrentPlatform()
 	executable := writeExecutable(t, "old")
@@ -231,7 +272,7 @@ func TestAskUpdateAccepts(t *testing.T) {
 func TestAskUpdateDeclines(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	interactiveForTest(t)
-	usePrompt(t, func(latest, current string) bool { return false })
+	usePrompt(t, func(context.Context, string, string) (bool, error) { return false, nil })
 	platform := release.CurrentPlatform()
 	executable := writeExecutable(t, "old")
 	server := releaseServer(t, "v3.0.1", "update-all_3.0.1_"+platform.OS+"_"+platform.Arch+".tar.gz", nil, "")
@@ -246,9 +287,9 @@ func TestAskUpdateDeclines(t *testing.T) {
 func TestAskUpdateSuppressesDeclinedVersion(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	interactiveForTest(t)
-	usePrompt(t, func(string, string) bool {
+	usePrompt(t, func(context.Context, string, string) (bool, error) {
 		t.Fatal("prompt called for a declined version")
-		return false
+		return false, nil
 	})
 	if err := MarkDeclined("3.0.1"); err != nil {
 		t.Fatal(err)
@@ -266,9 +307,9 @@ func TestAskUpdateSuppressesDeclinedVersion(t *testing.T) {
 
 func TestAskUpdateSuppressedByEnvironment(t *testing.T) {
 	t.Setenv(SkipEnv, "1")
-	usePrompt(t, func(string, string) bool {
+	usePrompt(t, func(context.Context, string, string) (bool, error) {
 		t.Fatal("prompt called with SkipEnv set")
-		return false
+		return false, nil
 	})
 
 	accepted, declined := AskUpdate(t.Context(), "3.0.0")

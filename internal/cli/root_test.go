@@ -2,9 +2,12 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/cruffinoni/goreleasekit/release"
 	"github.com/cruffinoni/update-all/internal/config"
 	"github.com/cruffinoni/update-all/internal/updater"
 )
@@ -39,6 +42,30 @@ func TestRemovedFeaturesAreAbsent(t *testing.T) {
 		if subcommand.Name() == "logs" {
 			t.Error("removed logs command is still registered")
 		}
+	}
+}
+
+func TestUpdateCommandWithoutRelease(t *testing.T) {
+	previous := updateSelf
+	updateSelf = func(context.Context, string) (bool, error) {
+		return false, release.ErrNoRelease
+	}
+	t.Cleanup(func() { updateSelf = previous })
+
+	cmd := NewRoot("9.8.7")
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"update"})
+	err := cmd.Execute()
+	if !errors.Is(err, release.ErrNoRelease) {
+		t.Fatalf("Execute() error = %v, want release.ErrNoRelease", err)
+	}
+	if code := ExitCode(err); code != 1 {
+		t.Fatalf("ExitCode() = %d, want 1", code)
+	}
+	if strings.Contains(out.String(), "already up to date") || strings.Contains(out.String(), "updated successfully") {
+		t.Fatalf("unexpected success output: %q", out.String())
 	}
 }
 
