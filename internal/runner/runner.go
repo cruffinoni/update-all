@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/cruffinoni/update-all/internal/ui"
 	"github.com/cruffinoni/update-all/internal/updater"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/term"
@@ -48,9 +49,15 @@ func (r Result) Note() string {
 		matches := re.FindAllStringSubmatch(r.Output, -1)
 		if len(matches) > 0 {
 			if r.Label == "BREW" {
+				seen := make(map[string]bool, len(matches))
 				parts := make([]string, 0, len(matches))
 				for _, match := range matches {
-					parts = append(parts, match[1]+" "+match[2])
+					part := match[1] + " " + match[2]
+					if seen[part] {
+						continue
+					}
+					seen[part] = true
+					parts = append(parts, part)
 				}
 				return strings.Join(parts, ", ")
 			}
@@ -621,43 +628,85 @@ func ResultsSummary(results []Result) (int, int) {
 	return ok, fail
 }
 
-// PrintFailures prints the trailing error output of failed results.
-func PrintFailures(results []Result) {
+// tally splits results into succeeded, failed, and cancelled counts.
+func tally(results []Result) (ok, failed, cancelled int) {
+	for _, result := range results {
+		switch {
+		case result.Cancelled:
+			cancelled++
+		case result.Succeeded:
+			ok++
+		default:
+			failed++
+		}
+	}
+	return ok, failed, cancelled
+}
+
+// failColor colors a failure count red unless there is nothing to report.
+func failColor(failed int) string {
+	if failed > 0 {
+		return ui.Red
+	}
+	return ui.Green
+}
+
+// PrintFailures writes the trailing error output of failed results.
+func PrintFailures(w io.Writer, results []Result, color bool) {
 	for _, result := range results {
 		if result.Succeeded {
 			continue
 		}
-		fmt.Printf("\n✗ %s — exit %d\n", result.Label, result.ExitCode)
+		icon, code, detail := "✗", ui.Red, fmt.Sprintf("exit %d", result.ExitCode)
+		if result.Cancelled {
+			icon, code, detail = "⊘", ui.Yellow, "cancelled"
+		}
+		header := fmt.Sprintf("%s %s — %s", icon, result.Label, detail)
+		fmt.Fprintf(w, "\n%s\n", ui.Paint(color, code, header))
 		lines := strings.Split(strings.TrimRight(result.Output, "\n"), "\n")
 		n := result.ErrorLines
 		if n > len(lines) {
 			n = len(lines)
 		}
-		if n > 0 {
-			for _, line := range lines[len(lines)-n:] {
-				fmt.Printf("  %s\n", line)
-			}
+		for _, line := range lines[len(lines)-n:] {
+			fmt.Fprintf(w, "  %s\n", line)
 		}
 	}
 }
 
-// PrintSummary prints the per-tool and overall result table.
-func PrintSummary(results []Result, elapsed time.Duration) {
-	fmt.Println()
-	fmt.Printf("%-3s %-10s %9s  %s\n", "", "Tool", "Time", "Notes")
+// PrintSummary writes the per-tool and overall result table. Successes are
+// green, failures red, and cancelled jobs yellow; the glyphs stay the primary
+// signal so the table still reads without color.
+func PrintSummary(w io.Writer, results []Result, elapsed time.Duration, color bool) {
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "%-3s %-10s %9s  %s\n", "", "Tool", "Time", "Notes")
 	for _, result := range results {
-		icon := "✓"
-		if !result.Succeeded {
-			icon = "✗"
+		icon, code := "✓", ui.Green
+		switch {
+		case result.Cancelled:
+			icon, code = "⊘", ui.Yellow
+		case !result.Succeeded:
+			icon, code = "✗", ui.Red
 		}
-		fmt.Printf("%-3s %-10s %9s  %s\n", icon, result.Label, fmtDuration(result.Duration), result.Note())
+		fmt.Fprintf(w, "%s   %-10s %9s  %s\n", ui.Paint(color, code, icon), result.Label, fmtDuration(result.Duration), result.Note())
 	}
-	ok, fail := ResultsSummary(results)
-	icon := "✓"
-	if fail > 0 {
-		icon = "✗"
+	ok, failed, cancelled := tally(results)
+	icon, code := "✓", ui.Green
+	switch {
+	case failed > 0:
+		icon, code = "✗", ui.Red
+	case cancelled > 0:
+		icon, code = "⊘", ui.Yellow
 	}
-	fmt.Printf("%s  %d succeeded  ·  %d failed  ·  %s\n", icon, ok, fail, fmtDuration(elapsed))
+	counts := []string{
+		ui.Paint(color, ui.Green, fmt.Sprintf("%d succeeded", ok)),
+		ui.Paint(color, failColor(failed), fmt.Sprintf("%d failed", failed)),
+	}
+	if cancelled > 0 {
+		counts = append(counts, ui.Paint(color, ui.Yellow, fmt.Sprintf("%d cancelled", cancelled)))
+	}
+	counts = append(counts, fmtDuration(elapsed))
+	fmt.Fprintf(w, "%s  %s\n", ui.Paint(color, code, icon), strings.Join(counts, "  ·  "))
 }
 
 // versionLine reads the first version line from spec, reporting whether the

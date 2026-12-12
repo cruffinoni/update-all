@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/cruffinoni/update-all/internal/updater"
 	"golang.org/x/sync/errgroup"
 )
@@ -246,5 +247,62 @@ func TestVersionLineTimesOut(t *testing.T) {
 	line, timedOut, err := versionLine(ctx, updater.Spec{Executable: "bash", VersionArgs: []string{"-c", "sleep 5"}})
 	if !timedOut || line != "" || err == nil {
 		t.Fatalf("versionLine() = %q, timedOut=%v, err=%v", line, timedOut, err)
+	}
+}
+
+func TestPrintSummaryColorsStates(t *testing.T) {
+	results := []Result{
+		{Label: "BREW", Succeeded: true, Duration: time.Second, Output: "Upgrading 2 formulae"},
+		{Label: "NPM", ExitCode: 1, Duration: 2 * time.Second, Output: "boom"},
+		{Label: "APT", Cancelled: true, Duration: 3 * time.Second},
+	}
+	var plain, colored bytes.Buffer
+	PrintSummary(&plain, results, time.Minute, false)
+	PrintSummary(&colored, results, time.Minute, true)
+
+	if strings.Contains(plain.String(), "\x1b[") {
+		t.Fatalf("plain summary contains escapes:\n%s", plain.String())
+	}
+	for _, want := range []string{
+		"\x1b[32m✓\x1b[0m", "\x1b[31m✗\x1b[0m", "\x1b[33m⊘\x1b[0m",
+		"\x1b[32m1 succeeded\x1b[0m", "\x1b[31m1 failed\x1b[0m", "\x1b[33m1 cancelled\x1b[0m",
+	} {
+		if !strings.Contains(colored.String(), want) {
+			t.Fatalf("colored summary missing %q:\n%s", want, colored.String())
+		}
+	}
+	if want, got := plain.String(), ansi.Strip(colored.String()); want != got {
+		t.Fatalf("color changed layout:\nplain:\n%s\nstripped:\n%s", want, got)
+	}
+}
+
+func TestPrintSummaryKeepsCleanRunGreen(t *testing.T) {
+	var out bytes.Buffer
+	PrintSummary(&out, []Result{{Label: "BREW", Succeeded: true}}, time.Second, true)
+	for _, want := range []string{"\x1b[32m0 failed\x1b[0m", "\x1b[32m1 succeeded\x1b[0m"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("clean summary missing %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "\x1b[31m") {
+		t.Fatalf("clean summary contains red:\n%s", out.String())
+	}
+}
+
+func TestPrintFailuresColorsHeaderOnly(t *testing.T) {
+	var out bytes.Buffer
+	PrintFailures(&out, []Result{{Label: "BREW", ExitCode: 1, Output: "step\nerror: boom", ErrorLines: 1}}, true)
+	if !strings.Contains(out.String(), "\x1b[31m✗ BREW — exit 1\x1b[0m") {
+		t.Fatalf("failure header not red:\n%q", out.String())
+	}
+	if !strings.Contains(out.String(), "\n  error: boom\n") {
+		t.Fatalf("error tail missing or recolored:\n%q", out.String())
+	}
+}
+
+func TestNoteDedupesRepeatedBrewCounts(t *testing.T) {
+	result := Result{Label: "BREW", Output: strings.Repeat("Upgrading 2 formulae\n", 5)}
+	if got := result.Note(); got != "2 formulae" {
+		t.Fatalf("Note() = %q, want %q", got, "2 formulae")
 	}
 }

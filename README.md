@@ -47,9 +47,12 @@ update-all update
 | `--skip LABELS` | Skip the comma-separated updater labels. |
 | `--jobs N` | Set the maximum number of parallel workers. |
 | `--plain` | Disable the inline progress dashboard and use line output. |
+| `--color MODE` | Colorize results: `auto` (default, interactive terminals only), `always`, or `never`. `auto` honors `NO_COLOR`, `TERM=dumb`, and `CI`. |
 | `--uninstall-agent` | Remove a scheduler installed by an earlier version. |
 | `--version`, `-v` | Show the CLI version. |
 | `update` | Update `update-all` from GitHub Releases. |
+
+The final report colors each result green, red for failures, and yellow for cancelled jobs; the check and cross glyphs carry the same information without color. Set `--color=never` or `NO_COLOR=1` to disable it.
 
 On an interactive terminal, `update-all` shows an inline progress dashboard with per-job status, elapsed time, and up to five recent output lines per running job. Use `--plain` or `UPDATE_ALL_PLAIN=1` to force line output; non-interactive output automatically stays line-oriented. Press Ctrl+C to cancel running updates; a second Ctrl+C exits immediately.
 
