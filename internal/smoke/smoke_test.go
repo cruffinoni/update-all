@@ -36,12 +36,32 @@ case "$1" in
       lines) i=0; while [ "$i" -lt 7 ]; do echo "line $i"; i=$((i+1)); done; sleep 0.3 ;;
       ansi) printf '\033[31mred\033[0m\007\n'; sleep 0.3 ;;
       slow) sleep 30 ;;
+      silent) sleep 11; echo "quiet done" ;;
+      huge) i=0; while [ "$i" -lt 5000 ]; do echo "line $i"; i=$((i+1)); done; sleep 0.5 ;;
       *) sleep 0.2; echo "foo 1.0 -> 1.1" ;;
     esac
     ;;
   autoremove) echo "==> Autoremoving" ;;
   cleanup) echo "==> Cleaning" ;;
   doctor) echo "ready" ;;
+  --version) echo "Homebrew 4.6.2" ;;
+  *) echo "brew $*" ;;
+esac`
+
+	stubbornBrewScript = `case "$1" in
+  update) echo "==> Updating Homebrew..." ;;
+  upgrade)
+    trap '' INT TERM HUP
+    echo "==> Upgrading 2 formulae"
+    while true; do sleep 1; done
+    ;;
+  --version) echo "Homebrew 4.6.2" ;;
+  *) echo "brew $*" ;;
+esac`
+
+	resizeBrewScript = `case "$1" in
+  update) echo "==> Updating Homebrew..." ;;
+  upgrade) echo "==> Upgrading 2 formulae"; sleep 1; echo "foo 1.0 -> 1.1" ;;
   --version) echo "Homebrew 4.6.2" ;;
   *) echo "brew $*" ;;
 esac`
@@ -205,16 +225,21 @@ func (c *capture) String() string {
 }
 
 type runConfig struct {
-	args    []string
-	tools   map[string]string
-	env     map[string]string
-	markers []string
-	input   string
-	signal  os.Signal
-	timeout time.Duration
-	rows    uint16
-	cols    uint16
-	nonTTY  bool
+	args        []string
+	tools       map[string]string
+	env         map[string]string
+	markers     []string
+	input       string
+	signal      os.Signal
+	signals     []os.Signal
+	signalGap   time.Duration
+	resize      *pty.Winsize
+	resizeDelay time.Duration
+	timeout     time.Duration
+	rows        uint16
+	cols        uint16
+	zeroSize    bool
+	nonTTY      bool
 }
 
 type runResult struct {
@@ -255,21 +280,28 @@ func runCLI(t *testing.T, cfg runConfig) runResult {
 		timeout = 10 * time.Second
 	}
 	if cfg.nonTTY {
-		cmd := exec.Command(bin, cfg.args...)
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, cfg.args...)
 		cmd.Dir = repoRoot(t)
 		cmd.Env = envList
 		var out bytes.Buffer
 		cmd.Stdout = &out
 		cmd.Stderr = &out
 		err := cmd.Run()
+		if ctx.Err() != nil {
+			t.Fatalf("non-TTY run timed out after %s\n%s", timeout, plain(out.String()))
+		}
 		return runResult{output: out.String(), exitCode: exitCode(err)}
 	}
 	rows, cols := cfg.rows, cfg.cols
-	if rows == 0 {
-		rows = 24
-	}
-	if cols == 0 {
-		cols = 80
+	if !cfg.zeroSize {
+		if rows == 0 {
+			rows = 24
+		}
+		if cols == 0 {
+			cols = 80
+		}
 	}
 	cmd := exec.Command(bin, cfg.args...)
 	cmd.Dir = repoRoot(t)
@@ -296,11 +328,49 @@ func runCLI(t *testing.T, cfg runConfig) runResult {
 			t.Fatalf("timed out waiting for markers %v\n%s", cfg.markers, plain(cap.String()))
 		}
 	}
+	if cfg.resize != nil {
+		if err := pty.Setsize(ptmx, cfg.resize); err != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = ptmx.Close()
+			_ = reader.Wait()
+			t.Fatalf("resize PTY: %v", err)
+		}
+		delay := cfg.resizeDelay
+		if delay == 0 {
+			delay = 250 * time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = ptmx.Close()
+			_ = reader.Wait()
+			t.Fatalf("timed out after resize\n%s", plain(cap.String()))
+		case <-time.After(delay):
+		}
+	}
 	if cfg.input != "" {
 		_, _ = ptmx.Write([]byte(cfg.input))
 	}
+	signals := cfg.signals
 	if cfg.signal != nil {
-		_ = cmd.Process.Signal(cfg.signal)
+		signals = append([]os.Signal{cfg.signal}, signals...)
+	}
+	for index, sig := range signals {
+		if index > 0 {
+			gap := cfg.signalGap
+			if gap == 0 {
+				gap = 150 * time.Millisecond
+			}
+			select {
+			case <-ctx.Done():
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				_ = ptmx.Close()
+				_ = reader.Wait()
+				t.Fatalf("timed out between signals\n%s", plain(cap.String()))
+			case <-time.After(gap):
+			}
+		}
+		_ = cmd.Process.Signal(sig)
 	}
 	done := make(chan struct{})
 	var waitErr error
@@ -632,6 +702,148 @@ func TestOSLinux(t *testing.T) {
 	})
 	requireExit(t, res, 0)
 	requireContains(t, plain(res.output), "APT", "OS", "succeeded")
+}
+
+func TestSecondInterruptForcesExit(t *testing.T) {
+	tools := versionTools()
+	tools["brew"] = stubbornBrewScript
+	res := runCLI(t, runConfig{
+		args:      []string{"--only", "BREW"},
+		tools:     tools,
+		markers:   []string{"Upgrading 2 formulae"},
+		signals:   []os.Signal{os.Interrupt, os.Interrupt},
+		signalGap: 250 * time.Millisecond,
+		timeout:   10 * time.Second,
+	})
+	requireExit(t, res, 130)
+	requireContains(t, res.output, "\x1b[?25h")
+}
+
+func TestCancelDuringSudoPrompt(t *testing.T) {
+	tools := versionTools()
+	tools["sudo"] = sudoScript
+	tools["tailscale"] = tailscaleScript
+	res := runCLI(t, runConfig{
+		args:    []string{"--only", "TAILSCALE"},
+		tools:   tools,
+		markers: []string{"Password:"},
+		signal:  os.Interrupt,
+		timeout: 10 * time.Second,
+	})
+	requireExit(t, res, 130)
+	text := plain(res.output)
+	requireContains(t, text, "Run cancelled.")
+	requireNotContains(t, text, "tailscale update")
+	requireContains(t, res.output, "\x1b[?25h")
+}
+
+func TestResizeKeepsDashboard(t *testing.T) {
+	tools := versionTools()
+	tools["brew"] = resizeBrewScript
+	res := runCLI(t, runConfig{
+		args:    []string{"--only", "BREW"},
+		tools:   tools,
+		markers: []string{"Upgrading 2 formulae"},
+		resize:  &pty.Winsize{Rows: 10, Cols: 40},
+		timeout: 10 * time.Second,
+	})
+	requireExit(t, res, 0)
+	text := plain(res.output)
+	requireContains(t, text, "BREW", "succeeded")
+	requireContains(t, res.output, "\x1b[?25l", "\x1b[?25h")
+}
+
+func TestZeroSizePTY(t *testing.T) {
+	tools := versionTools()
+	tools["brew"] = brewScript
+	res := runCLI(t, runConfig{
+		args:     []string{"--only", "BREW"},
+		tools:    tools,
+		zeroSize: true,
+		timeout:  10 * time.Second,
+	})
+	requireExit(t, res, 0)
+	requireNotContains(t, res.output, "\x1b[?25l")
+	text := plain(res.output)
+	requireContains(t, text, "$ brew update", "succeeded")
+}
+
+func TestSilenceNotice(t *testing.T) {
+	tools := versionTools()
+	tools["brew"] = brewScript
+	res := runCLI(t, runConfig{
+		args:    []string{"--only", "BREW"},
+		tools:   tools,
+		env:     map[string]string{"SMOKE_BREW_MODE": "silent"},
+		markers: []string{"Upgrading 2 formulae"},
+		timeout: 20 * time.Second,
+	})
+	requireExit(t, res, 0)
+	text := plain(res.output)
+	requireContains(t, text, "⏸", "succeeded")
+}
+
+func TestJobOrderingStable(t *testing.T) {
+	tools := versionTools()
+	tools["npm"] = `if [ "$1" = "-v" ]; then echo "12.2.3"; exit 0; fi
+echo "npm done"`
+	tools["pnpm"] = `if [ "$1" = "-v" ]; then echo "12.26.0"; exit 0; fi
+sleep 0.4
+echo "pnpm done"`
+	res := runCLI(t, runConfig{
+		args:    []string{"--only", "NPM,PNPM", "--jobs", "2"},
+		tools:   tools,
+		timeout: 10 * time.Second,
+	})
+	requireExit(t, res, 0)
+	text := plain(res.output)
+	index := strings.LastIndex(text, "Tool")
+	if index < 0 {
+		t.Fatalf("summary missing:\n%s", text)
+	}
+	var labels []string
+	for _, line := range strings.Split(text[index:], "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && (fields[1] == "NPM" || fields[1] == "PNPM") {
+			labels = append(labels, fields[1])
+		}
+	}
+	if len(labels) != 2 || labels[0] != "NPM" || labels[1] != "PNPM" {
+		t.Fatalf("summary order = %v, want [NPM PNPM]", labels)
+	}
+}
+
+func TestHugeOutput(t *testing.T) {
+	tools := versionTools()
+	tools["brew"] = brewScript
+	res := runCLI(t, runConfig{
+		args:  []string{"--only", "BREW"},
+		tools: tools,
+		env:   map[string]string{"SMOKE_BREW_MODE": "huge"},
+		// The dashboard keeps the last lines of a running job, so the largest
+		// line number proves output continued past the cap.
+		markers: []string{"line 4999"},
+		timeout: 20 * time.Second,
+	})
+	requireExit(t, res, 0)
+	requireContains(t, plain(res.output), "succeeded")
+}
+
+func TestHelpAndCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"help", []string{"--help"}, "Usage:"},
+		{"completion", []string{"completion", "bash"}, "__start_update-all"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runCLI(t, runConfig{args: tc.args, nonTTY: true})
+			requireExit(t, res, 0)
+			requireContains(t, res.output, tc.want)
+		})
+	}
 }
 
 func TestNarrowTerminal(t *testing.T) {
