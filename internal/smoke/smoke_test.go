@@ -451,6 +451,33 @@ func TestCancelSingleJob(t *testing.T) {
 	requireContains(t, res.output, "\x1b[?25h")
 }
 
+func TestCancelSIGTERM(t *testing.T) {
+	testCancelSignal(t, syscall.SIGTERM)
+}
+
+func TestCancelSIGHUP(t *testing.T) {
+	testCancelSignal(t, syscall.SIGHUP)
+}
+
+func testCancelSignal(t *testing.T, sig os.Signal) {
+	t.Helper()
+	tools := versionTools()
+	tools["brew"] = brewScript
+	res := runCLI(t, runConfig{
+		args:    []string{"--only", "BREW"},
+		tools:   tools,
+		env:     map[string]string{"SMOKE_BREW_MODE": "slow"},
+		markers: []string{"Upgrading 2 formulae"},
+		signal:  sig,
+		timeout: 10 * time.Second,
+	})
+	requireExit(t, res, 130)
+	text := plain(res.output)
+	requireContains(t, text, "Run cancelled.")
+	requireNotContains(t, text, "Versions")
+	requireContains(t, res.output, "\x1b[?25h")
+}
+
 func TestCancelParallelJobs(t *testing.T) {
 	dir := t.TempDir()
 	npmDone := filepath.Join(dir, "npm.done")

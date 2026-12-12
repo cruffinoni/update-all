@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/cruffinoni/update-all/internal/dashboard"
 	"github.com/cruffinoni/update-all/internal/runner"
 	"github.com/cruffinoni/update-all/internal/selfupdate"
+	"github.com/cruffinoni/update-all/internal/terminal"
 	"github.com/cruffinoni/update-all/internal/ui"
 	"github.com/cruffinoni/update-all/internal/updater"
 	"github.com/spf13/cobra"
@@ -60,13 +62,22 @@ func filter(all []updater.Updater, options config.Options) []updater.Updater {
 	return out
 }
 
-// interruptContext cancels ctx on the first interrupt and restores the cursor
-// before a second interrupt terminates the process.
+// interruptContext cancels ctx on the first SIGINT, SIGTERM, or SIGHUP. A
+// second signal restores the terminal and exits immediately.
 func interruptContext(parent context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)
 	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, os.Interrupt)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	done := make(chan struct{})
+	var once sync.Once
 	var group errgroup.Group
+	stop := func() {
+		once.Do(func() {
+			close(done)
+			cancel()
+		})
+		_ = group.Wait()
+	}
 	group.Go(func() error {
 		select {
 		case <-ctx.Done():
@@ -75,12 +86,17 @@ func interruptContext(parent context.Context) (context.Context, context.CancelFu
 		case <-signals:
 		}
 		cancel()
-		<-signals
-		fmt.Fprint(os.Stdout, "\x1b[?25h\n")
-		os.Exit(130)
+		select {
+		case <-done:
+			signal.Stop(signals)
+		case <-signals:
+			terminal.Restore()
+			fmt.Fprint(os.Stdout, "\x1b[?25h\n")
+			os.Exit(130)
+		}
 		return nil
 	})
-	return ctx, cancel
+	return ctx, stop
 }
 
 // run executes the selected updaters and prints the failure, summary, and
@@ -269,7 +285,9 @@ func run(ctx context.Context, options config.Options, version string) error {
 
 func newUpdateCommand(version string) *cobra.Command {
 	return &cobra.Command{Use: "update", Short: "Update update-all from GitHub Releases", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
-		updated, err := selfupdate.Update(cmd.Context(), version)
+		ctx, cancel := interruptContext(cmd.Context())
+		defer cancel()
+		updated, err := selfupdate.Update(ctx, version)
 		if err != nil {
 			return err
 		}

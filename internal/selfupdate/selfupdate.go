@@ -15,6 +15,7 @@ import (
 	"github.com/cruffinoni/goreleasekit/release"
 	"github.com/cruffinoni/goreleasekit/semver"
 	"github.com/cruffinoni/goreleasekit/updater"
+	"github.com/cruffinoni/update-all/internal/terminal"
 	"golang.org/x/term"
 )
 
@@ -89,16 +90,13 @@ func IsInteractive() bool {
 
 // askTTY asks the user on the controlling terminal. It returns true for an
 // empty answer, "y", or "yes".
-func askTTY(latest, current string) bool {
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+func askTTY(ctx context.Context, latest, current string) (bool, error) {
+	answer, err := terminal.ReadLine(ctx, fmt.Sprintf("[update-all] Version %s is available (current %s). Update now? [Y/n] ", latest, current), false)
 	if err != nil {
-		return false
+		return false, err
 	}
-	defer tty.Close()
-	fmt.Fprintf(tty, "[update-all] Version %s is available (current %s). Update now? [Y/n] ", latest, current)
-	var answer string
-	_, _ = fmt.Fscanln(tty, &answer)
-	return answer == "" || strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes")
+	answer = strings.TrimSpace(answer)
+	return answer == "" || strings.EqualFold(answer, "y") || strings.EqualFold(answer, "yes"), nil
 }
 
 // AskUpdate checks GitHub for a newer release and prompts once per declined
@@ -124,7 +122,11 @@ func AskUpdate(ctx context.Context, current string) (bool, string) {
 			return false, ""
 		}
 	}
-	if prompt(latest, current) {
+	accepted, err := prompt(ctx, latest, current)
+	if err != nil {
+		return false, ""
+	}
+	if accepted {
 		return true, ""
 	}
 	return false, latest

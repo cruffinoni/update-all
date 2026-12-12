@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/cruffinoni/update-all/internal/terminal"
 	"github.com/cruffinoni/update-all/internal/ui"
 	"github.com/cruffinoni/update-all/internal/updater"
 	"golang.org/x/sync/errgroup"
@@ -163,18 +164,11 @@ func (b *Broker) get(reason string, reprompt bool) (string, error) {
 	if reason != "" {
 		fmt.Fprintln(os.Stderr, reason)
 	}
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return "", fmt.Errorf("open controlling terminal: %w", err)
-	}
-	defer tty.Close()
-	fmt.Fprint(tty, "  sudo password: ")
-	password, err := term.ReadPassword(int(tty.Fd()))
-	fmt.Fprintln(tty)
+	password, err := terminal.ReadLine(context.Background(), "  sudo password: ", true)
 	if err != nil {
 		return "", err
 	}
-	b.password = string(password)
+	b.password = password
 	return b.password, nil
 }
 
@@ -185,45 +179,10 @@ func (b *Broker) cached() string {
 	return b.password
 }
 
-type passwordResult struct {
-	value string
-	err   error
-}
-
 // ReadPassword reads a password from the controlling terminal, returning
-// context.Canceled when ctx is cancelled before the user finishes typing.
+// ctx.Err() when ctx is cancelled before the user finishes typing.
 func ReadPassword(ctx context.Context, prompt string) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return "", fmt.Errorf("open controlling terminal: %w", err)
-	}
-	defer tty.Close()
-	state, stateErr := term.GetState(int(tty.Fd()))
-	fmt.Fprint(tty, prompt)
-	results := make(chan passwordResult, 1)
-	var group errgroup.Group
-	group.Go(func() error {
-		value, readErr := term.ReadPassword(int(tty.Fd()))
-		results <- passwordResult{value: string(value), err: readErr}
-		return nil
-	})
-	select {
-	case <-ctx.Done():
-		if stateErr == nil {
-			_ = term.Restore(int(tty.Fd()), state)
-		}
-		return "", ctx.Err()
-	case result := <-results:
-		_ = group.Wait()
-		fmt.Fprintln(tty)
-		if result.err != nil {
-			return "", result.err
-		}
-		return result.value, nil
-	}
+	return terminal.ReadLine(ctx, prompt, true)
 }
 
 var (
