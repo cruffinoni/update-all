@@ -14,19 +14,21 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/cruffinoni/update-all/internal/runner"
+	"github.com/cruffinoni/update-all/internal/ui"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/term"
 )
 
 const (
-	maxTail    = 5
-	refresh    = 100 * time.Millisecond
-	resetCode  = "\x1b[0m"
-	dimCode    = "\x1b[2m"
-	redCode    = "\x1b[31m"
-	greenCode  = "\x1b[32m"
-	yellowCode = "\x1b[33m"
-	cyanCode   = "\x1b[36m"
+	maxTail      = 5
+	refresh      = 100 * time.Millisecond
+	minCommand   = 16
+	silenceAfter = 10 * time.Second
+	dimCode      = ui.Dim
+	redCode      = ui.Red
+	greenCode    = ui.Green
+	yellowCode   = ui.Yellow
+	cyanCode     = ui.Cyan
 )
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -165,10 +167,7 @@ func pad(left, right string, width int) string {
 
 // paint wraps s in code when color is enabled.
 func paint(enabled bool, code, s string) string {
-	if !enabled {
-		return s
-	}
-	return code + s + resetCode
+	return ui.Paint(enabled, code, s)
 }
 
 // spinner returns the current spinner frame.
@@ -245,12 +244,6 @@ func Supported() bool {
 	return err == nil && width > 0 && height > 0
 }
 
-// ColorEnabled reports whether ANSI color is appropriate for the current
-// environment.
-func ColorEnabled() bool {
-	return os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
-}
-
 // jobIcon returns the state glyph for j.
 func (d *Dashboard) jobIcon(j *job, now time.Time) string {
 	switch j.state {
@@ -279,24 +272,14 @@ func (d *Dashboard) jobClock(j *job, now time.Time) string {
 	}
 }
 
-// statusText returns the status column for j.
-func (d *Dashboard) statusText(j *job, now time.Time) string {
+// statusText returns the command or result column for j.
+func (d *Dashboard) statusText(j *job) string {
 	switch j.state {
 	case stateRunning:
-		text := j.command
-		if text == "" {
-			text = "starting"
+		if j.command == "" {
+			return "starting"
 		}
-		if j.pid > 0 {
-			text += fmt.Sprintf(" · pid %d", j.pid)
-		}
-		if !j.lastOutput.IsZero() {
-			silence := now.Sub(j.lastOutput)
-			if silence >= 10*time.Second {
-				text += " · no output for " + formatShort(silence)
-			}
-		}
-		return text
+		return j.command
 	case stateDone:
 		if j.note != "" {
 			return j.note
@@ -315,10 +298,111 @@ func (d *Dashboard) statusText(j *job, now time.Time) string {
 	}
 }
 
+// quiet reports whether j has gone without output for the silence threshold.
+func (j *job) quiet(now time.Time) bool {
+	return !j.lastOutput.IsZero() && now.Sub(j.lastOutput) >= silenceAfter
+}
+
+// fits reports whether meta leaves at least minCommand cells for the command,
+// including the two-cell gap that separates them.
+func fits(avail int, meta string) bool {
+	return avail-ansi.StringWidth(meta)-2 >= minCommand
+}
+
+// metaText returns the right-aligned metadata for j while it is silent. The
+// pid is dropped before the quiet marker when the row is too narrow to keep
+// both and still leave room for the command.
+func (d *Dashboard) metaText(j *job, now time.Time, avail int) string {
+	if j.state != stateRunning || !j.quiet(now) {
+		return ""
+	}
+	marker := "⏸ " + formatShort(now.Sub(j.lastOutput))
+	if j.pid > 0 && fits(avail, fmt.Sprintf("pid %d · %s", j.pid, marker)) {
+		return fmt.Sprintf("pid %d · %s", j.pid, marker)
+	}
+	if fits(avail, marker) {
+		return marker
+	}
+	return ""
+}
+
+// cutHead trims r to limit runes, preferring a word or path boundary.
+func cutHead(r []rune, limit int) []rune {
+	if limit >= len(r) {
+		return r
+	}
+	for i := limit - 1; i >= limit/2; i-- {
+		switch r[i] {
+		case ' ':
+			return r[:i]
+		case '/', '@', '=':
+			return r[:i+1]
+		}
+	}
+	return r[:limit]
+}
+
+// cutTail trims r to limit runes from its end, preferring a word or path
+// boundary so the visible suffix starts on a token.
+func cutTail(r []rune, limit int) []rune {
+	if limit >= len(r) {
+		return r
+	}
+	start := len(r) - limit
+	for i := start; i < start+limit/2; i++ {
+		switch r[i] {
+		case ' ':
+			return r[i+1:]
+		case '/', '@', '=':
+			return r[i:]
+		}
+	}
+	return r[start:]
+}
+
+// elideCommand shortens a command to width cells, keeping its head and tail so
+// the binary and the trailing flags stay visible.
+func elideCommand(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= width {
+		return s
+	}
+	if width < 24 {
+		return ansi.Truncate(s, width, "…")
+	}
+	keep := width - 1
+	head := strings.TrimRight(string(cutHead(runes, keep*3/5)), " ")
+	tail := string(cutTail(runes, keep-len([]rune(head))))
+	text := head + "…" + tail
+	if ansi.StringWidth(text) > width {
+		return ansi.Truncate(text, width, "…")
+	}
+	return text
+}
+
+// jobLineLocked renders the single-line header for j: fixed columns, command,
+// then right-aligned metadata.
+func (d *Dashboard) jobLineLocked(j *job, width int, now time.Time) string {
+	left := fmt.Sprintf("%s %-10s %7s  ", d.jobIcon(j, now), j.label, d.jobClock(j, now))
+	avail := width - ansi.StringWidth(left)
+	meta := d.metaText(j, now, avail)
+	commandWidth := avail
+	if meta != "" {
+		commandWidth = avail - ansi.StringWidth(meta) - 2
+	}
+	line := left + elideCommand(d.statusText(j), commandWidth)
+	if meta == "" {
+		return truncate(line, width)
+	}
+	return pad(line, paint(d.color, dimCode, meta), width)
+}
+
 // renderJobLocked renders j and up to tailLimit recent output lines.
 func (d *Dashboard) renderJobLocked(j *job, tailLimit, width int, now time.Time) []string {
-	line := fmt.Sprintf("%s %-10s %7s  %s", d.jobIcon(j, now), j.label, d.jobClock(j, now), d.statusText(j, now))
-	lines := []string{truncate(line, width)}
+	lines := []string{d.jobLineLocked(j, width, now)}
 	if j.state != stateRunning || tailLimit <= 0 {
 		return lines
 	}
