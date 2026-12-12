@@ -44,6 +44,15 @@ func ParseColor(value string) ColorMode {
 	}
 }
 
+// Interactive reports whether f can host a transient progress line. It rejects
+// CI and dumb terminals even when f is a terminal.
+func Interactive(f *os.File) bool {
+	if os.Getenv("CI") != "" || os.Getenv("TERM") == "dumb" {
+		return false
+	}
+	return term.IsTerminal(int(f.Fd()))
+}
+
 // Enabled resolves mode for f. Auto honors NO_COLOR, TERM=dumb, and CI, then
 // requires f to be a terminal so redirected output stays free of escapes.
 func Enabled(mode ColorMode, f *os.File) bool {

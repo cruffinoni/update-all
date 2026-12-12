@@ -169,6 +169,7 @@ func baseEnv(fakeBinPath, home string) map[string]string {
 		"HOME":                      home,
 		"TERM":                      "xterm-256color",
 		"UPDATE_ALL_NO_SELF_UPDATE": "1",
+		"GOTELEMETRY":               "off",
 		"LANG":                      "C.UTF-8",
 		"TMPDIR":                    os.TempDir(),
 	}

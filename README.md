@@ -56,6 +56,8 @@ The final report colors each result green, red for failures, and yellow for canc
 
 On an interactive terminal, `update-all` shows an inline progress dashboard with per-job status, elapsed time, and up to five recent output lines per running job. Use `--plain` or `UPDATE_ALL_PLAIN=1` to force line output; non-interactive output automatically stays line-oriented. Press Ctrl+C to cancel running updates; a second Ctrl+C exits immediately.
 
+Before the dashboard starts, `update-all` probes which tools are installed. If probing takes longer than a moment, an interactive run shows a transient status line on stderr and then a one-line availability summary; timed-out or failed probes are reported there as warnings. `--plain`, `TERM=dumb`, and non-interactive runs skip the status line but keep the warnings.
+
 Use `update-all --help` for help and `update-all completion` to generate shell completion scripts. Options can also be set with environment variables using the `UPDATE_ALL_` prefix, for example `UPDATE_ALL_JOBS=4`. Explicit command-line flags take precedence. There is no config file.
 
 ## Updates performed

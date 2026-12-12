@@ -4,6 +4,7 @@ package updater
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,6 +19,10 @@ import (
 // probeTimeout bounds shell-based availability and version probes.
 const probeTimeout = 5 * time.Second
 
+// ErrUnavailable reports that a tool is not installed or not applicable on the
+// current platform.
+var ErrUnavailable = errors.New("tool unavailable")
+
 // Spec describes how to detect a tool and read its version.
 type Spec struct {
 	Executable  string
@@ -27,12 +32,13 @@ type Spec struct {
 }
 
 // Updater is one labeled update step with an availability check and shell
-// commands.
+// commands. Check returns nil when the tool is available, ErrUnavailable when
+// it is not installed, and a probe error when the check itself fails.
 type Updater struct {
 	Label       string
 	Description string
 	Commands    []string
-	Check       func(context.Context) bool
+	Check       func(context.Context) error
 	Sequential  bool
 	RequiresOS  bool
 	NeedsSudo   bool
@@ -75,17 +81,30 @@ func shellCommand(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// loginShellAvailable reports whether name resolves inside a login shell.
-func loginShellAvailable(ctx context.Context, name string) bool {
+// loginShellProbe reports whether name resolves inside a login shell. It
+// returns ErrUnavailable when the command is absent, the probe context error
+// when the shell does not answer in time, and the shell error otherwise.
+func loginShellProbe(ctx context.Context, name string) error {
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	cmd := shellCommand(probeCtx, "-lc", "export NVM_DIR=\"$HOME/.nvm\"; [ -s \"$NVM_DIR/nvm.sh\" ] && . \"$NVM_DIR/nvm.sh\" >/dev/null 2>&1; command -v \"$1\"", "update-all", name)
-	return cmd.Run() == nil
+	err := cmd.Run()
+	if err == nil {
+		return nil
+	}
+	if probeCtx.Err() != nil {
+		return probeCtx.Err()
+	}
+	if _, ok := errors.AsType[*exec.ExitError](err); ok {
+		return ErrUnavailable
+	}
+	return err
 }
 
-// AvailableContext reports whether the spec's executable exists on the current
-// platform, bounding shell probes with ctx.
-func (s Spec) AvailableContext(ctx context.Context) bool {
+// Check reports whether the spec's executable is available. It returns nil when
+// it is, ErrUnavailable when it is absent or not applicable, and a probe error
+// when the check cannot be completed.
+func (s Spec) Check(ctx context.Context) error {
 	if len(s.Platforms) > 0 {
 		ok := false
 		for _, platform := range s.Platforms {
@@ -94,14 +113,22 @@ func (s Spec) AvailableContext(ctx context.Context) bool {
 			}
 		}
 		if !ok {
-			return false
+			return ErrUnavailable
 		}
 	}
 	if s.LoginShell {
-		return loginShellAvailable(ctx, s.Executable)
+		return loginShellProbe(ctx, s.Executable)
 	}
-	_, err := exec.LookPath(s.Executable)
-	return err == nil
+	if _, err := exec.LookPath(s.Executable); err != nil {
+		return ErrUnavailable
+	}
+	return nil
+}
+
+// AvailableContext reports whether the spec's executable exists on the current
+// platform, bounding shell probes with ctx.
+func (s Spec) AvailableContext(ctx context.Context) bool {
+	return s.Check(ctx) == nil
 }
 
 // Available reports whether the spec's executable exists.
@@ -130,10 +157,14 @@ func brewCommands() []string {
 	return append(commands, "brew autoremove", "brew cleanup --prune=all", "brew doctor || true")
 }
 
-// yarnV1Present reports whether the installed Yarn is version 1.
-func yarnV1Present(ctx context.Context) bool {
-	if !commandSpecs["yarn"].AvailableContext(ctx) {
-		return false
+// yarnV1Present reports whether the installed Yarn is version 1, or why that
+// cannot be determined.
+func yarnV1Present(ctx context.Context) error {
+	if err := commandSpecs["yarn"].Check(ctx); err != nil {
+		if errors.Is(err, ErrUnavailable) {
+			return ErrUnavailable
+		}
+		return err
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
@@ -141,36 +172,48 @@ func yarnV1Present(ctx context.Context) bool {
 	var output bytes.Buffer
 	cmd.Stdout = &output
 	if err := cmd.Run(); err != nil {
-		return false
+		if probeCtx.Err() != nil {
+			return probeCtx.Err()
+		}
+		if _, ok := errors.AsType[*exec.ExitError](err); ok {
+			return ErrUnavailable
+		}
+		return err
 	}
 	parts := strings.Split(strings.TrimSpace(output.String()), ".")
 	major, err := strconv.Atoi(parts[0])
-	return err == nil && major == 1
+	if err != nil || major != 1 {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 // All returns the updater catalog in execution order.
 func All() []Updater {
 	return []Updater{
-		{Label: "BREW", Description: "Homebrew formulae & casks", Check: commandSpecs["brew"].AvailableContext, Sequential: true, Commands: brewCommands(), ErrorLines: 30, AutoAnswer: true},
-		{Label: "APT", Description: "APT system packages", Check: commandSpecs["apt"].AvailableContext, Sequential: true, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo apt update", "sudo apt full-upgrade -y", "sudo apt autoremove -y", "sudo apt clean"}, ErrorLines: 20},
-		{Label: "SNAP", Description: "Snap packages", Check: commandSpecs["snap"].AvailableContext, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo snap refresh"}, ErrorLines: 15},
-		{Label: "FLATPAK", Description: "Flatpak packages", Check: commandSpecs["flatpak"].AvailableContext, Commands: []string{"flatpak update -y"}, ErrorLines: 15},
-		{Label: "MAS", Description: "Mac App Store", Check: commandSpecs["mas"].AvailableContext, Commands: []string{"mas upgrade"}, ErrorLines: 10},
-		{Label: "NPM", Description: "npm global packages", Check: commandSpecs["npm"].AvailableContext, Commands: []string{shellPrefix() + "npm update -g"}, ErrorLines: 20},
-		{Label: "PNPM", Description: "pnpm global packages", Check: commandSpecs["pnpm"].AvailableContext, Commands: []string{shellPrefix() + "pnpm update -g"}, ErrorLines: 10},
+		{Label: "BREW", Description: "Homebrew formulae & casks", Check: commandSpecs["brew"].Check, Sequential: true, Commands: brewCommands(), ErrorLines: 30, AutoAnswer: true},
+		{Label: "APT", Description: "APT system packages", Check: commandSpecs["apt"].Check, Sequential: true, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo apt update", "sudo apt full-upgrade -y", "sudo apt autoremove -y", "sudo apt clean"}, ErrorLines: 20},
+		{Label: "SNAP", Description: "Snap packages", Check: commandSpecs["snap"].Check, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo snap refresh"}, ErrorLines: 15},
+		{Label: "FLATPAK", Description: "Flatpak packages", Check: commandSpecs["flatpak"].Check, Commands: []string{"flatpak update -y"}, ErrorLines: 15},
+		{Label: "MAS", Description: "Mac App Store", Check: commandSpecs["mas"].Check, Commands: []string{"mas upgrade"}, ErrorLines: 10},
+		{Label: "NPM", Description: "npm global packages", Check: commandSpecs["npm"].Check, Commands: []string{shellPrefix() + "npm update -g"}, ErrorLines: 20},
+		{Label: "PNPM", Description: "pnpm global packages", Check: commandSpecs["pnpm"].Check, Commands: []string{shellPrefix() + "pnpm update -g"}, ErrorLines: 10},
 		{Label: "YARN", Description: "Yarn global packages", Check: yarnV1Present, Commands: []string{shellPrefix() + "yarn global upgrade"}, ErrorLines: 15},
-		{Label: "PIPX", Description: "pipx packages", Check: commandSpecs["pipx"].AvailableContext, Commands: []string{"pipx upgrade-all --include-injected"}, ErrorLines: 25},
-		{Label: "RUST", Description: "Rust toolchain (rustup)", Check: commandSpecs["rustup"].AvailableContext, Commands: []string{"rustup self update && rustup update"}, ErrorLines: 15},
-		{Label: "CARGO", Description: "Cargo-installed binaries", Check: commandSpecs["cargo-install-update"].AvailableContext, Commands: []string{"cargo install-update -a"}, ErrorLines: 30},
-		{Label: "ASDF", Description: "asdf plugins", Check: commandSpecs["asdf"].AvailableContext, Commands: []string{"asdf update && asdf plugin-update --all"}, ErrorLines: 15},
-		{Label: "MISE", Description: "mise toolchain", Check: commandSpecs["mise"].AvailableContext, Commands: []string{"mise self-update -y && mise upgrade -y"}, ErrorLines: 10},
-		{Label: "TAILSCALE", Description: "Tailscale", Check: commandSpecs["tailscale"].AvailableContext, NeedsSudo: true, Commands: []string{"sudo tailscale update"}, ErrorLines: 15},
-		{Label: "HERMES", Description: "Hermes Agent CLI", Check: commandSpecs["hermes"].AvailableContext, Commands: []string{"hermes update"}, ErrorLines: 15},
-		{Label: "CLAUDE", Description: "Claude CLI", Check: commandSpecs["claude"].AvailableContext, Commands: []string{"claude update"}, ErrorLines: 10},
-		{Label: "OMZ", Description: "Oh My Zsh", Check: func(context.Context) bool {
+		{Label: "PIPX", Description: "pipx packages", Check: commandSpecs["pipx"].Check, Commands: []string{"pipx upgrade-all --include-injected"}, ErrorLines: 25},
+		{Label: "RUST", Description: "Rust toolchain (rustup)", Check: commandSpecs["rustup"].Check, Commands: []string{"rustup self update && rustup update"}, ErrorLines: 15},
+		{Label: "CARGO", Description: "Cargo-installed binaries", Check: commandSpecs["cargo-install-update"].Check, Commands: []string{"cargo install-update -a"}, ErrorLines: 30},
+		{Label: "ASDF", Description: "asdf plugins", Check: commandSpecs["asdf"].Check, Commands: []string{"asdf update && asdf plugin-update --all"}, ErrorLines: 15},
+		{Label: "MISE", Description: "mise toolchain", Check: commandSpecs["mise"].Check, Commands: []string{"mise self-update -y && mise upgrade -y"}, ErrorLines: 10},
+		{Label: "TAILSCALE", Description: "Tailscale", Check: commandSpecs["tailscale"].Check, NeedsSudo: true, Commands: []string{"sudo tailscale update"}, ErrorLines: 15},
+		{Label: "HERMES", Description: "Hermes Agent CLI", Check: commandSpecs["hermes"].Check, Commands: []string{"hermes update"}, ErrorLines: 15},
+		{Label: "CLAUDE", Description: "Claude CLI", Check: commandSpecs["claude"].Check, Commands: []string{"claude update"}, ErrorLines: 10},
+		{Label: "OMZ", Description: "Oh My Zsh", Check: func(context.Context) error {
 			home, _ := os.UserHomeDir()
 			info, err := os.Stat(filepath.Join(home, ".oh-my-zsh"))
-			return err == nil && info.IsDir()
+			if err != nil || !info.IsDir() {
+				return ErrUnavailable
+			}
+			return nil
 		}, Commands: []string{`RUNZSH=no CHSH=no KEEP_ZSHRC=yes env ZSH="$HOME/.oh-my-zsh" sh "$HOME/.oh-my-zsh/tools/upgrade.sh" || git -C "$HOME/.oh-my-zsh" pull --rebase --autostash`}, ErrorLines: 15},
 	}
 }
