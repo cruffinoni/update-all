@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cruffinoni/goreleasekit/buildinfo"
 	"github.com/cruffinoni/update-all/internal/agent"
 	"github.com/cruffinoni/update-all/internal/config"
 	"github.com/cruffinoni/update-all/internal/dashboard"
@@ -100,6 +101,19 @@ func interruptContext(parent context.Context) (context.Context, context.CancelFu
 	return ctx, stop
 }
 
+// isReleaseBuild reports whether the running binary came from the release
+// pipeline. Development, local and GoReleaser snapshot builds were never
+// published, so they must not advertise or install a "newer" release. Tests
+// replace it to simulate both kinds of build.
+var isReleaseBuild = buildinfo.IsRelease
+
+// selfUpdateCheckEnabled reports whether an automatic release check may run.
+// Only release builds qualify: an unpublished build would announce a bogus
+// update, and the check contacts GitHub.
+func selfUpdateCheckEnabled(release, terminal bool, skipEnv string) bool {
+	return release && terminal && skipEnv == ""
+}
+
 // run executes the selected updaters and prints the failure, summary, and
 // version reports.
 func run(ctx context.Context, options config.Options, version string) error {
@@ -107,7 +121,7 @@ func run(ctx context.Context, options config.Options, version string) error {
 	defer cancel()
 	color := ui.Enabled(ui.ParseColor(options.Color), os.Stdout)
 
-	if runner.IsTerminal() && os.Getenv(selfupdate.SkipEnv) == "" {
+	if selfUpdateCheckEnabled(isReleaseBuild(), runner.IsTerminal(), os.Getenv(selfupdate.SkipEnv)) {
 		if update, declined := selfupdate.AskUpdate(ctx, version); update {
 			updated, err := selfupdate.Update(ctx, version)
 			switch {
