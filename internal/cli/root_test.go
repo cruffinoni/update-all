@@ -80,3 +80,37 @@ func TestFilterOnlySkipAndOS(t *testing.T) {
 		t.Fatalf("default labels=%v", got)
 	}
 }
+
+func TestSelfUpdateCheckOnlyForReleaseBuilds(t *testing.T) {
+	tests := []struct {
+		name     string
+		release  bool
+		terminal bool
+		skipEnv  string
+		want     bool
+	}{
+		{"release build on a terminal", true, true, "", true},
+		{"development build", false, true, "", false},
+		{"snapshot build", false, true, "", false},
+		{"skip environment", true, true, "1", false},
+		{"non-interactive", true, false, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := selfUpdateCheckEnabled(tt.release, tt.terminal, tt.skipEnv)
+			if got != tt.want {
+				t.Fatalf("selfUpdateCheckEnabled(%t, %t, %q) = %t, want %t",
+					tt.release, tt.terminal, tt.skipEnv, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestTestBinaryIsNotAReleaseBuild checks the wiring to buildinfo: a plain
+// go test build injects no linker version, so it must be classified as a
+// development build and never trigger an update check.
+func TestTestBinaryIsNotAReleaseBuild(t *testing.T) {
+	if isReleaseBuild() {
+		t.Fatal("test binary must not be classified as a release build")
+	}
+}

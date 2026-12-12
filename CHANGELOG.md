@@ -12,6 +12,13 @@ All notable changes to this project will be documented in this file.
 ### Added
 - Report slow pre-flight tool probes with a transient status line and a one-line availability summary on interactive terminals; timed-out and failed probes print warnings on stderr.
 
+### Changed
+- Use goreleasekit v0.1.0. The automatic update check only runs for release
+  builds (`buildinfo.IsRelease`), so development, local and GoReleaser snapshot
+  builds no longer contact GitHub or announce a bogus update.
+- Mark GoReleaser snapshots with `-X .../buildinfo.snapshot={{ .IsSnapshot }}`
+  and call the release workflow at `@v0.1.0`.
+
 ### Fixed
 - Availability checks now return a reason (not installed, timed out, or failed) instead of a boolean, so timeouts and probe failures are reported instead of silently skipping tools.
 

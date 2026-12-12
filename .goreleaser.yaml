@@ -17,6 +17,7 @@ builds:
       - -X github.com/cruffinoni/goreleasekit/buildinfo.version={{ .Version }}
       - -X github.com/cruffinoni/goreleasekit/buildinfo.commit={{ .FullCommit }}
       - -X github.com/cruffinoni/goreleasekit/buildinfo.date={{ .Date }}
+      - -X github.com/cruffinoni/goreleasekit/buildinfo.snapshot={{ .IsSnapshot }}
     mod_timestamp: "{{ .CommitTimestamp }}"
 
 archives:

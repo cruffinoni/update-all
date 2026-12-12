@@ -8,7 +8,7 @@ permissions: {}
 
 jobs:
   release:
-    uses: cruffinoni/goreleasekit/.github/workflows/release.yml@v0.0.1
+    uses: cruffinoni/goreleasekit/.github/workflows/release.yml@v0.1.0
     permissions:
       contents: write
       actions: read
