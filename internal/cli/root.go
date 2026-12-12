@@ -290,19 +290,23 @@ func run(ctx context.Context, options config.Options, version string) error {
 	return nil
 }
 
+// updateSelf is replaced by tests to exercise the update command without a
+// live GitHub release.
+var updateSelf = selfupdate.Update
+
 func newUpdateCommand(version string) *cobra.Command {
 	return &cobra.Command{Use: "update", Short: "Update update-all from GitHub Releases", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		ctx, cancel := interruptContext(cmd.Context())
 		defer cancel()
-		updated, err := selfupdate.Update(ctx, version)
+		updated, err := updateSelf(ctx, version)
 		if err != nil {
 			return err
 		}
 		if !updated {
-			fmt.Println("update-all is already up to date.")
+			fmt.Fprintln(cmd.OutOrStdout(), "update-all is already up to date.")
 			return nil
 		}
-		fmt.Println("update-all updated successfully.")
+		fmt.Fprintln(cmd.OutOrStdout(), "update-all updated successfully.")
 		return nil
 	}}
 }
