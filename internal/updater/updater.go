@@ -38,12 +38,16 @@ type Updater struct {
 	Label       string
 	Description string
 	Commands    []string
-	Check       func(context.Context) error
-	Sequential  bool
-	RequiresOS  bool
-	NeedsSudo   bool
-	ErrorLines  int
-	AutoAnswer  bool
+	// Env holds KEY=value entries added to the updater's environment. It lets a
+	// catalog entry opt out of an interactive prompt without changing the
+	// command line shown in reports.
+	Env        []string
+	Check      func(context.Context) error
+	Sequential bool
+	RequiresOS bool
+	NeedsSudo  bool
+	ErrorLines int
+	AutoAnswer bool
 }
 
 var commandSpecs = map[string]Spec{
@@ -191,7 +195,7 @@ func yarnV1Present(ctx context.Context) error {
 // All returns the updater catalog in execution order.
 func All() []Updater {
 	return []Updater{
-		{Label: "BREW", Description: "Homebrew formulae & casks", Check: commandSpecs["brew"].Check, Sequential: true, Commands: brewCommands(), ErrorLines: 30, AutoAnswer: true},
+		{Label: "BREW", Description: "Homebrew formulae & casks", Check: commandSpecs["brew"].Check, Sequential: true, Commands: brewCommands(), Env: []string{"HOMEBREW_NO_ASK=1"}, ErrorLines: 30, AutoAnswer: true},
 		{Label: "APT", Description: "APT system packages", Check: commandSpecs["apt"].Check, Sequential: true, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo apt update", "sudo apt full-upgrade -y", "sudo apt autoremove -y", "sudo apt clean"}, ErrorLines: 20},
 		{Label: "SNAP", Description: "Snap packages", Check: commandSpecs["snap"].Check, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo snap refresh"}, ErrorLines: 15},
 		{Label: "FLATPAK", Description: "Flatpak packages", Check: commandSpecs["flatpak"].Check, Commands: []string{"flatpak update -y"}, ErrorLines: 15},

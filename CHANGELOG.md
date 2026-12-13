@@ -26,6 +26,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 - Availability checks now return a reason (not installed, timed out, or failed) instead of a boolean, so timeouts and probe failures are reported instead of silently skipping tools.
+- Homebrew 6 enables ask mode by default and blocks on `Do you want to proceed with the upgrade? [y/n]`; the `BREW` updater now runs brew with `HOMEBREW_NO_ASK=1`. The prompt auto-answer also inspects completed output lines, so a prompt printed with a trailing newline can no longer stall a run.
 
 ## [3.0.3] - 2026-12-12
 

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -112,6 +113,24 @@ func TestBrewCommands(t *testing.T) {
 	if len(commands) < 5 || commands[0] != "brew update" || commands[len(commands)-1] != "brew doctor || true" {
 		t.Fatalf("unexpected brew commands: %v", commands)
 	}
+}
+
+func TestBrewDisablesInteractiveAsk(t *testing.T) {
+	for _, item := range All() {
+		if item.Label != "BREW" {
+			continue
+		}
+		if !slices.Contains(item.Env, "HOMEBREW_NO_ASK=1") {
+			t.Fatalf("BREW env = %v, want HOMEBREW_NO_ASK=1 so brew upgrade never blocks on its y/n prompt", item.Env)
+		}
+		for _, command := range item.Commands {
+			if strings.Contains(command, "HOMEBREW_NO_ASK") {
+				t.Fatalf("HOMEBREW_NO_ASK belongs in Env, not the command line: %q", command)
+			}
+		}
+		return
+	}
+	t.Fatal("BREW updater not found")
 }
 
 func TestHermesUpdaterRunsWithoutSudo(t *testing.T) {

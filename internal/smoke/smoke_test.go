@@ -66,6 +66,24 @@ esac`
   *) echo "brew $*" ;;
 esac`
 
+	// askBrewScript mimics Homebrew 6, which blocks on a confirmation prompt
+	// unless HOMEBREW_NO_ASK is set.
+	askBrewScript = `case "$1" in
+  update) echo "==> Updating Homebrew..." ;;
+  upgrade)
+    if [ "${HOMEBREW_NO_ASK:-}" != "1" ]; then
+      echo "error: brew asked for confirmation and blocked" >&2
+      exit 1
+    fi
+    echo "==> Upgrading 2 formulae"
+    ;;
+  autoremove) echo "==> Autoremoving" ;;
+  cleanup) echo "==> Cleaning" ;;
+  doctor) echo "ready" ;;
+  --version) echo "Homebrew 6.0.0" ;;
+  *) echo "brew $*" ;;
+esac`
+
 	nodeVersionScript = `echo "v24.18.0"`
 	nodeTimeoutScript = `if [ "$1" = "-v" ]; then exec sleep 10; fi
 echo "v24.18.0"`
@@ -452,6 +470,16 @@ func TestPlainMode(t *testing.T) {
 	requireNotContains(t, res.output, "\x1b[?25l")
 	text := plain(res.output)
 	requireContains(t, text, "$ brew update", "==> Upgrading 2 formulae", "succeeded", "Versions")
+}
+
+func TestBrewAskModeDisabled(t *testing.T) {
+	tools := versionTools()
+	tools["brew"] = askBrewScript
+	res := runCLI(t, runConfig{args: []string{"--only", "BREW", "--plain"}, tools: tools})
+	requireExit(t, res, 0)
+	text := plain(res.output)
+	requireContains(t, text, "==> Upgrading 2 formulae", "succeeded")
+	requireNotContains(t, text, "asked for confirmation")
 }
 
 func TestNonTTYFallback(t *testing.T) {
