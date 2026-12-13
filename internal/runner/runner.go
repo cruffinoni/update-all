@@ -193,6 +193,12 @@ var (
 	questionRE   = regexp.MustCompile(`\?[\s:>]*$`)
 )
 
+// looksLikePrompt reports whether text asks a yes/no question, whether or not
+// the tool terminated the line before reading the answer.
+func looksLikePrompt(text string) bool {
+	return askTokenRE.MatchString(text) || questionRE.MatchString(text)
+}
+
 // fmtDuration renders d as a compact human-readable duration.
 func fmtDuration(d time.Duration) string {
 	s := int(d.Seconds())
@@ -258,6 +264,25 @@ func cancelProcessGroup(pid int, done <-chan struct{}) {
 	}
 }
 
+// withEnv returns the process environment with overrides applied, replacing
+// existing keys so an updater's values win over the inherited ones.
+func withEnv(overrides []string) []string {
+	keys := make(map[string]bool, len(overrides))
+	for _, entry := range overrides {
+		if key, _, found := strings.Cut(entry, "="); found {
+			keys[key] = true
+		}
+	}
+	env := make([]string, 0, len(os.Environ())+len(overrides))
+	for _, entry := range os.Environ() {
+		if key, _, found := strings.Cut(entry, "="); found && keys[key] {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env, overrides...)
+}
+
 // runCommand executes one shell command, streaming output through sink and
 // answering sudo or confirmation prompts when the updater requires it.
 func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *Broker, sink Sink) (string, int, bool) {
@@ -272,6 +297,9 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *
 		command = exec.Command("bash", "-lc", "stty -echo 2>/dev/null; "+cmdline)
 	} else {
 		command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
+	if len(u.Env) > 0 {
+		command.Env = withEnv(u.Env)
 	}
 	var (
 		master *os.File
@@ -325,10 +353,20 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *
 					if delim == '\r' && strings.HasPrefix(pending, "\n") {
 						pending = pending[1:]
 					}
+					clean := strings.TrimSpace(ansiRE.ReplaceAllString(line, ""))
+					// Some tools print the prompt with a trailing newline and
+					// then wait on a single keystroke (Homebrew 6 does), so a
+					// completed line can be the point where input is awaited.
+					if u.AutoAnswer && !answered && looksLikePrompt(clean) {
+						emitLine(sink, u.Label, clean+" [auto-answered: y]")
+						_, _ = io.WriteString(master, "y\n")
+						answered = true
+						continue
+					}
 					emitLine(sink, u.Label, redact(line, broker))
 				}
-				clean := ansiRE.ReplaceAllString(pending, "")
-				if u.NeedsSudo && sudoPromptRE.MatchString(clean) && !answered {
+				tail := ansiRE.ReplaceAllString(pending, "")
+				if u.NeedsSudo && sudoPromptRE.MatchString(tail) && !answered {
 					reprompt := rejectedRE.MatchString(all.String())
 					context := lastLines(all.String(), 2)
 					password, pwErr := broker.get(context, reprompt)
@@ -339,8 +377,8 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *
 					}
 					_, _ = io.WriteString(master, password+"\n")
 					answered = true
-				} else if u.AutoAnswer && (askTokenRE.MatchString(clean) || questionRE.MatchString(clean)) && !answered {
-					emitLine(sink, u.Label, strings.TrimSpace(clean)+" [auto-answered: y]")
+				} else if u.AutoAnswer && looksLikePrompt(tail) && !answered {
+					emitLine(sink, u.Label, strings.TrimSpace(tail)+" [auto-answered: y]")
 					_, _ = io.WriteString(master, "y\n")
 					answered = true
 				}

@@ -49,6 +49,23 @@ func TestExecuteAutoAnswersInteractivePrompt(t *testing.T) {
 	}
 }
 
+func TestExecuteAutoAnswersPromptOnCompletedLine(t *testing.T) {
+	u := updater.Updater{Label: "BREW", Commands: []string{`echo "==> Do you want to proceed with the upgrade? [y/n]"; if IFS= read -rn1 -t 2 answer; then printf 'answer=%s\n' "$answer"; else printf 'no answer\n'; exit 1; fi`}, Check: func(context.Context) error { return nil }, AutoAnswer: true}
+	got := Execute(u, &Broker{}, func(string) {})
+	if !got.Succeeded || !strings.Contains(got.Output, "answer=y") {
+		t.Fatalf("prompt on a completed line was not answered: output=%q exit=%d", got.Output, got.ExitCode)
+	}
+}
+
+func TestExecuteAppliesUpdaterEnv(t *testing.T) {
+	t.Setenv("UPDATE_ALL_TEST_ENV", "from-host")
+	u := updater.Updater{Label: "ENV", Commands: []string{`printf 'value=%s\n' "$UPDATE_ALL_TEST_ENV"`}, Env: []string{"UPDATE_ALL_TEST_ENV=from-catalog"}, Check: func(context.Context) error { return nil }}
+	got := Execute(u, &Broker{}, func(string) {})
+	if !got.Succeeded || !strings.Contains(got.Output, "value=from-catalog") {
+		t.Fatalf("updater env did not override the host env: output=%q exit=%d", got.Output, got.ExitCode)
+	}
+}
+
 func TestExecuteSendsCachedSudoPassword(t *testing.T) {
 	broker := &Broker{prompt: func(string) (string, error) { return "s3cret", nil }}
 	u := updater.Updater{
