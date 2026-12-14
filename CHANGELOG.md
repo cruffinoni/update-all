@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.0.7] - 2026-12-14
+
+### Added
+- Version bump to 3.0.7
+
 ## [3.0.7-dev.1] - 2026-12-14
 
 ### Added
