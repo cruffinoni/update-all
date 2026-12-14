@@ -90,6 +90,29 @@ upgrading. Because `update-all` runs unattended, the `BREW` updater sets
 automatically as a fallback, whether the tool terminates the prompt line or
 not.
 
+On macOS, a cask upgrade can require sudo on its own: Homebrew removes the old
+cask files with `sudo`, for example when upgrading Miniconda. The brew upgrade
+commands therefore run in a dedicated session without a controlling terminal,
+and update-all provides itself as Homebrew's `SUDO_ASKPASS` helper whenever it
+can prompt on a terminal, even if `SUDO_ASKPASS` is already set. A headless run
+falls back to the configured askpass program. Nothing is
+asked up front; when sudo requests a password, update-all pauses the dashboard,
+prompts without echo for each request sudo makes, and the upgrade continues.
+The request is only answered when the connecting process is this very binary
+and belongs to the setuid-root `sudo` of the running brew session, so a task
+script cannot receive the password by replacing the helper. The prompt shows
+the sudo command when it can be read, and otherwise the brew command being run,
+so you can see what the password authorizes. Passwords are redacted from the
+dashboard and reports. A credential verified earlier in the same run, for
+example by `--os`, is reused once for Homebrew so the run does not ask twice; if
+sudo rejects it, the prompt appears again. If no terminal is available, the run
+fails with Homebrew's own error and a hint to run the failing `brew` command
+directly in a terminal; never run `brew` itself with `sudo`.
+
+Set `UPDATE_ALL_KEEP_ASKPASS=1` to keep a configured `SUDO_ASKPASS` program
+instead of update-all's built-in prompt when a terminal is available.
+`UPDATE_ALL_ASKPASS_DEBUG=1` explains refused helper requests on stderr.
+
 Hermes updates and dependency repairs run as the installation owner. The updater does not use `sudo` for Hermes commands, avoiding root-owned files that can prevent the unprivileged gateway from starting. Elevated privileges are reserved for system-level updater operations.
 
 With `--os`, macOS runs `sudo softwareupdate -l` and `sudo softwareupdate -ia --verbose`. Linux runs `sudo apt full-upgrade -y` and `sudo apt autoremove -y`.

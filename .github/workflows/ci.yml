@@ -35,6 +35,8 @@ jobs:
         run: go build ./...
       - name: Test with the race detector
         run: go test -race ./...
+      - name: Test the relaxed askpass build
+        run: go test -tags askpassstub ./internal/askpass
       - name: Install terminal multiplexers
         run: sudo apt-get update && sudo apt-get install -y tmux screen
       - name: Smoke tests

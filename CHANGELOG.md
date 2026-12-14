@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.0.7-dev.1] - 2026-12-14
+
+### Added
+- Version bump to 3.0.7-dev.1
+
 ## [3.0.6] - 2026-12-13
 
 ### Added
@@ -30,7 +35,10 @@ All notable changes to this project will be documented in this file.
   and call the release workflow at `@v0.1.0`.
 
 ### Fixed
+- Homebrew's sudo prompt shows the brew command when the root sudo argv cannot be read, reuses the credential verified earlier in the same run so `--os` does not prompt twice, and still offers the recovery hint when sudo's own messages are localized. Long `TMPDIR` values fall back to a short socket path, stale askpass session directories are swept, and repeated failed prompts are capped.
+- The `askpassstub` build refuses to relax verification in release binaries.
 - Availability checks now return a reason (not installed, timed out, or failed) instead of a boolean, so timeouts and probe failures are reported instead of silently skipping tools.
+- Homebrew cask upgrades no longer hang on a hidden `Password:` prompt. On macOS, `brew upgrade` and `brew upgrade --cask --greedy` run in a session without a controlling terminal and use update-all as Homebrew's `SUDO_ASKPASS` helper: the password is requested only when sudo asks, typed without echo, and delivered only to this binary when run by the setuid-root sudo of the active brew session. When readable, the prompt shows the command sudo is about to run. Passwords are redacted from the dashboard and reports. Without a terminal, the run fails with Homebrew's error and a hint to run the failing `brew` command directly.
 - Homebrew 6 enables ask mode by default and blocks on `Do you want to proceed with the upgrade? [y/n]`; the `BREW` updater now runs brew with `HOMEBREW_NO_ASK=1`. The prompt auto-answer also inspects completed output lines, so a prompt printed with a trailing newline can no longer stall a run.
 
 ## [3.0.3] - 2026-12-12

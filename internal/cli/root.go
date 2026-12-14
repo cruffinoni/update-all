@@ -120,6 +120,8 @@ func run(ctx context.Context, options config.Options, version string) error {
 	ctx, cancel := interruptContext(ctx)
 	defer cancel()
 	color := ui.Enabled(ui.ParseColor(options.Color), os.Stdout)
+	// Clean up askpass sessions left behind by a killed run.
+	runner.SweepAskpass(24 * time.Hour)
 
 	if selfUpdateCheckEnabled(isReleaseBuild(), runner.IsTerminal(), os.Getenv(selfupdate.SkipEnv)) {
 		if update, declined := selfupdate.AskUpdate(ctx, version); update {
@@ -224,7 +226,7 @@ func run(ctx context.Context, options config.Options, version string) error {
 		fmt.Println()
 		fmt.Println()
 	}
-	broker := runner.NewBroker(func(reason string) (string, error) {
+	broker := runner.NewBroker(func(promptCtx context.Context, reason string) (string, error) {
 		if dash != nil {
 			dash.Pause()
 		}
@@ -237,7 +239,7 @@ func run(ctx context.Context, options config.Options, version string) error {
 		if reason != "" {
 			fmt.Fprintln(os.Stderr, reason)
 		}
-		return runner.ReadPassword(ctx, "  sudo password: ")
+		return runner.ReadPassword(promptCtx, "  sudo password: ")
 	})
 	started := time.Now()
 	if needsSudo {
