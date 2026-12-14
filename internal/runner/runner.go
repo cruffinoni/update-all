@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/cruffinoni/update-all/internal/askpass"
 	"github.com/cruffinoni/update-all/internal/terminal"
 	"github.com/cruffinoni/update-all/internal/ui"
 	"github.com/cruffinoni/update-all/internal/updater"
@@ -176,19 +177,29 @@ func (f SinkFunc) Observe(event Event) { f(event) }
 // Broker caches a sudo password and requests a fresh one when sudo rejects the
 // credential. Tests can supply prompt to replace the terminal reader.
 type Broker struct {
-	mu       sync.Mutex
-	password string
-	prompt   func(reason string) (string, error)
+	mu        sync.Mutex
+	password  string
+	secrets   []string
+	askReused bool
+	prompt    func(context.Context, string) (string, error)
 }
 
-// NewBroker builds a broker that uses prompt to obtain sudo passwords.
-func NewBroker(prompt func(reason string) (string, error)) *Broker {
+// NewBroker builds a broker that uses prompt to obtain sudo passwords. The
+// prompt context is cancelled when the command that needs the password stops.
+func NewBroker(prompt func(context.Context, string) (string, error)) *Broker {
 	return &Broker{prompt: prompt}
+}
+
+// remember records a captured password for redaction. The caller holds b.mu.
+func (b *Broker) remember(password string) {
+	if password != "" {
+		b.secrets = append(b.secrets, password)
+	}
 }
 
 // get returns the cached password, prompting when none is cached or when
 // reprompt asks for a credential after a rejection.
-func (b *Broker) get(reason string, reprompt bool) (string, error) {
+func (b *Broker) get(ctx context.Context, reason string, reprompt bool) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if reprompt {
@@ -198,10 +209,11 @@ func (b *Broker) get(reason string, reprompt bool) (string, error) {
 		return b.password, nil
 	}
 	if b.prompt != nil {
-		password, err := b.prompt(reason)
+		password, err := b.prompt(ctx, reason)
 		if err != nil {
 			return "", err
 		}
+		b.remember(password)
 		b.password = password
 		return password, nil
 	}
@@ -209,12 +221,44 @@ func (b *Broker) get(reason string, reprompt bool) (string, error) {
 	if reason != "" {
 		fmt.Fprintln(os.Stderr, reason)
 	}
-	password, err := terminal.ReadLine(context.Background(), "  sudo password: ", true)
+	password, err := terminal.ReadLine(ctx, "  sudo password: ", true)
 	if err != nil {
 		return "", err
 	}
+	b.remember(password)
 	b.password = password
 	return b.password, nil
+}
+
+// ask obtains a password for an on-demand sudo prompt. Unlike get it never
+// reuses a cached credential, because sudo owns retries and may be asking
+// after its own cached timestamp expired.
+func (b *Broker) ask(ctx context.Context, reason string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// Reuse the credential verified earlier in this run once, so --os does not
+	// prompt twice. If sudo rejects it, the next request prompts fresh.
+	if b.password != "" && !b.askReused {
+		b.askReused = true
+		b.remember(b.password)
+		return b.password, nil
+	}
+	// Only the first ask of a run may reuse the verified credential; a password
+	// obtained from an askpass prompt is not reused for a second request.
+	b.askReused = true
+	if b.prompt == nil {
+		return "", errors.New("no sudo password prompt available")
+	}
+	password, err := b.prompt(ctx, reason)
+	if err != nil {
+		return "", err
+	}
+	if password == "" {
+		return "", errors.New("empty sudo password")
+	}
+	b.password = password
+	b.remember(password)
+	return password, nil
 }
 
 // cached returns the password already captured by get.
@@ -222,6 +266,23 @@ func (b *Broker) cached() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.password
+}
+
+// sensitive returns every captured password, longest first, so a password that
+// contains another one is always redacted as a whole.
+func (b *Broker) sensitive() []string {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	secrets := make([]string, 0, len(b.secrets)+1)
+	if b.password != "" {
+		secrets = append(secrets, b.password)
+	}
+	secrets = append(secrets, b.secrets...)
+	sort.SliceStable(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	return secrets
 }
 
 // ReadPassword reads a password from the controlling terminal, returning
@@ -236,7 +297,74 @@ var (
 	rejectedRE   = regexp.MustCompile(`(?i)sorry, try again\.|authentication fail(?:ure|ed)`)
 	askTokenRE   = regexp.MustCompile(`(?i)(\[y/n\]|\[yes/no\]|\(y/n\)|\(yes/no\))`)
 	questionRE   = regexp.MustCompile(`\?[\s:>]*$`)
+
+	// sudoFailureRE matches English sudo diagnostics from a sudo that never
+	// received a password. Homebrew's own wrapper below is not localized.
+	sudoFailureRE = regexp.MustCompile(`(?im)^sudo: (?:a terminal is required to read the password|a password is required|no askpass program specified|no password was provided|3 incorrect password attempts)`)
+	// brewSudoFailureRE matches Homebrew's wrapper for a failed sudo command
+	// regardless of the user's locale.
+	brewSudoFailureRE = regexp.MustCompile("(?m)Failure while executing; `?/usr/bin/sudo")
 )
+
+// sudoAskpassReason explains the Homebrew-specific password prompt. detail is
+// the command sudo is about to run when it could be read, so the user sees what
+// the password authorizes.
+func sudoAskpassReason(detail string) string {
+	if detail == "" {
+		return "Homebrew is requesting administrator access (sudo)."
+	}
+	return "Homebrew needs administrator access: " + detail
+}
+
+// hasControllingTerminal reports whether the password prompt can open /dev/tty.
+func hasControllingTerminal() bool {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	_ = tty.Close()
+	return true
+}
+
+// keepUserAskpass reports whether the user asked to keep their SUDO_ASKPASS
+// program instead of update-all's built-in prompt.
+func keepUserAskpass() bool {
+	value := os.Getenv("UPDATE_ALL_KEEP_ASKPASS")
+	return value == "1" || strings.EqualFold(value, "true")
+}
+
+// askpassHooks carries the askpass dependencies that tests replace.
+type askpassHooks struct {
+	verify      func(askpass.Peer, int) error
+	promptTTY   func() bool
+	keepAskpass func() bool
+}
+
+// resolved fills unset hooks with their production values.
+func (h askpassHooks) resolved() askpassHooks {
+	if h.verify == nil {
+		h.verify = askpass.VerifyPeer
+	}
+	if h.promptTTY == nil {
+		h.promptTTY = hasControllingTerminal
+	}
+	if h.keepAskpass == nil {
+		h.keepAskpass = keepUserAskpass
+	}
+	return h
+}
+
+// SweepAskpass removes askpass session directories left by crashed runs.
+func SweepAskpass(age time.Duration) {
+	askpass.SweepStale(age)
+}
+
+// defaultAskpassHooks wires the production askpass dependencies.
+var defaultAskpassHooks = askpassHooks{
+	verify:      askpass.VerifyPeer,
+	promptTTY:   hasControllingTerminal,
+	keepAskpass: keepUserAskpass,
+}
 
 // looksLikePrompt reports whether text asks a yes/no question, whether or not
 // the tool terminated the line before reading the answer.
@@ -264,14 +392,10 @@ func fmtDuration(d time.Duration) string {
 	return fmt.Sprintf("%d s", sec)
 }
 
-// redact replaces the cached sudo password in s so it never reaches logs.
+// redact replaces every captured sudo password in s so it never reaches logs.
 func redact(s string, broker *Broker) string {
-	if broker == nil {
-		return s
-	}
-	pw := broker.cached()
-	if pw != "" {
-		return strings.ReplaceAll(s, pw, "********")
+	for _, secret := range broker.sensitive() {
+		s = strings.ReplaceAll(s, secret, "********")
 	}
 	return s
 }
@@ -328,23 +452,83 @@ func withEnv(overrides []string) []string {
 	return append(env, overrides...)
 }
 
-// runCommand executes one shell command, streaming output through sink and
+// sudoAskpassHint explains how to finish a Homebrew command whose sudo prompt
+// could not be answered. It returns nil when no credential was needed.
+func sudoAskpassHint(out string, session *askpass.Session) []string {
+	var (
+		failure error
+		served  int
+	)
+	if session != nil {
+		failure = session.Failure()
+		served = session.Served()
+	}
+	if failure == nil && !sudoFailureRE.MatchString(out) && !brewSudoFailureRE.MatchString(out) {
+		return nil
+	}
+	message := "hint: Homebrew needed sudo for a cask change and could not read a password."
+	if failure == nil && served > 0 {
+		message = "hint: Homebrew's sudo request failed after a password was supplied."
+	}
+	hint := []string{"", message}
+	if failure != nil {
+		hint = append(hint, "reason: "+failure.Error())
+	}
+	return append(hint, "Run the failing brew command directly in your terminal; do not run `brew` itself with sudo.")
+}
+
+// commandRun groups the dependencies of one command run.
+type commandRun struct {
+	broker *Broker
+	sink   Sink
+	hooks  askpassHooks
+}
+
+// runCommand executes one shell command, streaming output through run.sink and
 // answering sudo or confirmation prompts when the updater requires it.
-func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *Broker, sink Sink) (string, int, bool) {
+func runCommand(ctx context.Context, cmdline string, u updater.Updater, run commandRun) (string, int, bool) {
 	if err := ctx.Err(); err != nil {
 		return "", 130, true
 	}
 	var output strings.Builder
 	code := 0
-	interactive := u.NeedsSudo || u.AutoAnswer
+	// Homebrew asks sudo for cask removals on its own. Those commands run in a
+	// session without a controlling terminal, so a password can only arrive
+	// through the askpass helper and a hidden prompt can never stall the run.
+	askpassMode := u.SudoAskpass != nil && u.SudoAskpass(cmdline)
+	interactive := (u.NeedsSudo || u.AutoAnswer) && !askpassMode
 	command := exec.Command("bash", "-lc", cmdline)
-	if interactive {
+	switch {
+	case interactive:
 		command = exec.Command("bash", "-lc", "stty -echo 2>/dev/null; "+cmdline)
-	} else {
+	case askpassMode:
+		command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	default:
 		command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
-	if len(u.Env) > 0 {
-		command.Env = withEnv(u.Env)
+	overrides := append([]string(nil), u.Env...)
+	var session *askpass.Session
+	// Route sudo through this binary whenever update-all can prompt. Only fall
+	// back to a user-configured askpass program in a headless run, where that
+	// program may be the only way to obtain the password.
+	if askpassMode && (os.Getenv("SUDO_ASKPASS") == "" || (run.hooks.promptTTY() && !run.hooks.keepAskpass())) {
+		exe, exeErr := os.Executable()
+		if exeErr != nil {
+			return fmt.Sprintf("prepare sudo askpass helper: %v", exeErr), 1, false
+		}
+		session, exeErr = askpass.NewSession(exe)
+		if exeErr != nil {
+			return fmt.Sprintf("prepare sudo askpass helper: %v", exeErr), 1, false
+		}
+		defer session.Close()
+		// A forced exit skips deferred calls, so also clean up the helper
+		// directory through the terminal-restoration registry.
+		unregister := terminal.RegisterRestore(session.Close)
+		defer unregister()
+		overrides = append(overrides, "SUDO_ASKPASS="+session.AskpassPath())
+	}
+	if len(overrides) > 0 {
+		command.Env = withEnv(overrides)
 	}
 	var (
 		master *os.File
@@ -367,8 +551,24 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *
 			return err.Error(), 1, false
 		}
 	}
-	if sink != nil {
-		sink.Observe(Event{Kind: EventProcess, Label: u.Label, PID: command.Process.Pid})
+	if run.sink != nil {
+		run.sink.Observe(Event{Kind: EventProcess, Label: u.Label, PID: command.Process.Pid})
+	}
+	// The askpass server must stop before runCommand returns, so an in-flight
+	// prompt is cancelled with the command instead of outliving it.
+	askpassCtx, stopAskpass := context.WithCancel(ctx)
+	defer stopAskpass()
+	var askpassGroup errgroup.Group
+	if session != nil {
+		askpassGroup.Go(func() error {
+			session.Serve(askpassCtx, command.Process.Pid, cmdline, func(promptCtx context.Context, detail string) (string, error) {
+				if run.broker == nil {
+					return "", errors.New("no sudo password prompt available")
+				}
+				return run.broker.ask(promptCtx, sudoAskpassReason(detail))
+			}, run.hooks.verify)
+			return nil
+		})
 	}
 	doneCtx, doneCancel := context.WithCancel(context.Background())
 	stopCancel := context.AfterFunc(ctx, func() { cancelProcessGroup(command.Process.Pid, doneCtx.Done()) })
@@ -403,27 +603,27 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *
 					// then wait on a single keystroke (Homebrew 6 does), so a
 					// completed line can be the point where input is awaited.
 					if u.AutoAnswer && !answered && looksLikePrompt(clean) {
-						emitLine(sink, u.Label, clean+" [auto-answered: y]")
+						emitLine(run.sink, u.Label, redact(clean+" [auto-answered: y]", run.broker))
 						_, _ = io.WriteString(master, "y\n")
 						answered = true
 						continue
 					}
-					emitLine(sink, u.Label, redact(line, broker))
+					emitLine(run.sink, u.Label, redact(line, run.broker))
 				}
 				tail := ansiRE.ReplaceAllString(pending, "")
 				if u.NeedsSudo && sudoPromptRE.MatchString(tail) && !answered {
 					reprompt := rejectedRE.MatchString(all.String())
 					context := lastLines(all.String(), 2)
-					password, pwErr := broker.get(context, reprompt)
+					password, pwErr := run.broker.get(ctx, context, reprompt)
 					if pwErr != nil {
 						_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 						_ = command.Wait()
-						return redact(all.String()+pwErr.Error(), broker), 1, false
+						return redact(all.String()+pwErr.Error(), run.broker), 1, false
 					}
 					_, _ = io.WriteString(master, password+"\n")
 					answered = true
 				} else if u.AutoAnswer && looksLikePrompt(tail) && !answered {
-					emitLine(sink, u.Label, strings.TrimSpace(tail)+" [auto-answered: y]")
+					emitLine(run.sink, u.Label, redact(strings.TrimSpace(tail)+" [auto-answered: y]", run.broker))
 					_, _ = io.WriteString(master, "y\n")
 					answered = true
 				}
@@ -440,9 +640,9 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *
 				code = 1
 			}
 		}
-		output.WriteString(redact(all.String(), broker))
+		output.WriteString(redact(all.String(), run.broker))
 		if pending != "" && strings.TrimSpace(pending) != "" {
-			emitLine(sink, u.Label, redact(strings.TrimRight(pending, "\r"), broker))
+			emitLine(run.sink, u.Label, redact(strings.TrimRight(pending, "\r"), run.broker))
 		}
 	} else {
 		var all strings.Builder
@@ -451,7 +651,7 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *
 		for scanner.Scan() {
 			line := scanner.Text()
 			all.WriteString(line + "\n")
-			emitLine(sink, u.Label, line)
+			emitLine(run.sink, u.Label, redact(line, run.broker))
 		}
 		waitErr := command.Wait()
 		if waitErr != nil {
@@ -461,7 +661,15 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *
 				code = 1
 			}
 		}
-		output.WriteString(all.String())
+		output.WriteString(redact(all.String(), run.broker))
+	}
+	stopAskpass()
+	_ = askpassGroup.Wait()
+	if askpassMode && code != 0 && ctx.Err() == nil {
+		for _, line := range sudoAskpassHint(output.String(), session) {
+			output.WriteString(line + "\n")
+			emitLine(run.sink, u.Label, line)
+		}
 	}
 	if ctx.Err() != nil {
 		return output.String(), 130, true
@@ -469,8 +677,8 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *
 	return output.String(), code, false
 }
 
-// ExecuteContext runs every command in u and returns the combined result.
-func ExecuteContext(ctx context.Context, u updater.Updater, broker *Broker, sink Sink) Result {
+// executeContext is ExecuteContext with injectable askpass dependencies.
+func executeContext(ctx context.Context, u updater.Updater, broker *Broker, sink Sink, hooks askpassHooks) Result {
 	start := time.Now()
 	code := 0
 	cancelled := false
@@ -488,7 +696,7 @@ func ExecuteContext(ctx context.Context, u updater.Updater, broker *Broker, sink
 		if sink != nil {
 			sink.Observe(Event{Kind: EventCommand, Label: u.Label, Text: cmd})
 		}
-		out, result, wasCancelled := runCommand(ctx, cmd, u, broker, sink)
+		out, result, wasCancelled := runCommand(ctx, cmd, u, commandRun{broker: broker, sink: sink, hooks: hooks.resolved()})
 		full.WriteString(out)
 		if code == 0 && result != 0 {
 			code = result
@@ -505,6 +713,11 @@ func ExecuteContext(ctx context.Context, u updater.Updater, broker *Broker, sink
 		sink.Observe(Event{Kind: EventDone, Label: u.Label, Result: &res})
 	}
 	return res
+}
+
+// ExecuteContext runs every command in u and returns the combined result.
+func ExecuteContext(ctx context.Context, u updater.Updater, broker *Broker, sink Sink) Result {
+	return executeContext(ctx, u, broker, sink, defaultAskpassHooks)
 }
 
 // Execute runs every command in u and forwards lines to emit.
