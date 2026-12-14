@@ -348,12 +348,16 @@ func TestNoteDedupesRepeatedBrewCounts(t *testing.T) {
 // can be exercised without running sudo.
 func acceptPeer(askpass.Peer, int) error { return nil }
 
-// allowAskpass relaxes helper verification for the duration of one test.
-func allowAskpass(t *testing.T) {
-	t.Helper()
-	previous := verifyAskpass
-	verifyAskpass = acceptPeer
-	t.Cleanup(func() { verifyAskpass = previous })
+// executeHooked runs an updater with explicit askpass hooks.
+func executeHooked(u updater.Updater, broker *Broker, emit func(string), hooks askpassHooks) Result {
+	return executeContext(context.Background(), u, broker, SinkFunc(func(event Event) {
+		switch event.Kind {
+		case EventCommand:
+			emit("$ " + event.Text)
+		case EventLine:
+			emit(event.Text)
+		}
+	}), hooks)
 }
 
 func askpassUpdater(commands ...string) updater.Updater {
@@ -367,7 +371,6 @@ func askpassUpdater(commands ...string) updater.Updater {
 
 func TestAskpassDeliversPasswordAndRedacts(t *testing.T) {
 	t.Setenv("SUDO_ASKPASS", "")
-	allowAskpass(t)
 	var prompts atomic.Int32
 	broker := &Broker{prompt: func(context.Context, string) (string, error) {
 		prompts.Add(1)
@@ -375,7 +378,7 @@ func TestAskpassDeliversPasswordAndRedacts(t *testing.T) {
 	}}
 	u := askpassUpdater(`pw="$("$SUDO_ASKPASS" 'Password:')"; printf 'got:%s\n' "$pw"`)
 
-	got := Execute(u, broker, func(string) {})
+	got := executeHooked(u, broker, func(string) {}, askpassHooks{verify: acceptPeer})
 	if !got.Succeeded {
 		t.Fatalf("askpass command failed: %+v", got)
 	}
@@ -392,7 +395,6 @@ func TestAskpassDeliversPasswordAndRedacts(t *testing.T) {
 
 func TestAskpassPromptsForEachRequest(t *testing.T) {
 	t.Setenv("SUDO_ASKPASS", "")
-	allowAskpass(t)
 	passwords := []string{"first-secret", "second-secret"}
 	var prompts atomic.Int32
 	broker := &Broker{prompt: func(context.Context, string) (string, error) {
@@ -401,7 +403,7 @@ func TestAskpassPromptsForEachRequest(t *testing.T) {
 	}}
 	u := askpassUpdater(`a="$("$SUDO_ASKPASS")"; b="$("$SUDO_ASKPASS")"; printf 'a=%s b=%s\n' "$a" "$b"`)
 
-	got := Execute(u, broker, func(string) {})
+	got := executeHooked(u, broker, func(string) {}, askpassHooks{verify: acceptPeer})
 	if !got.Succeeded {
 		t.Fatalf("askpass command failed: %+v", got)
 	}
@@ -427,7 +429,7 @@ func TestAskpassTextDoesNotPrompt(t *testing.T) {
 	}}
 	u := askpassUpdater(`printf 'Password: '`)
 
-	got := Execute(u, broker, func(string) {})
+	got := executeHooked(u, broker, func(string) {}, askpassHooks{})
 	if !got.Succeeded {
 		t.Fatalf("command failed: %+v", got)
 	}
@@ -445,7 +447,7 @@ func TestAskpassRejectsUnprivilegedCaller(t *testing.T) {
 	}}
 	u := askpassUpdater(`if "$SUDO_ASKPASS" 'Password:' >/dev/null 2>&1; then printf 'granted\n'; else printf 'denied\n'; fi`)
 
-	got := Execute(u, broker, func(string) {})
+	got := executeHooked(u, broker, func(string) {}, askpassHooks{})
 	if !strings.Contains(got.Output, "denied") || strings.Contains(got.Output, "granted") {
 		t.Fatalf("unprivileged caller was served: %q", got.Output)
 	}
@@ -458,7 +460,7 @@ func TestAskpassFailureExplainsFallback(t *testing.T) {
 	t.Setenv("SUDO_ASKPASS", "")
 	u := askpassUpdater(`echo "sudo: a password is required" >&2; exit 1`)
 
-	got := Execute(u, &Broker{}, func(string) {})
+	got := executeHooked(u, &Broker{}, func(string) {}, askpassHooks{})
 	if got.Succeeded {
 		t.Fatalf("command unexpectedly succeeded: %+v", got)
 	}
@@ -471,7 +473,7 @@ func TestAskpassSuccessHasNoHint(t *testing.T) {
 	t.Setenv("SUDO_ASKPASS", "")
 	u := askpassUpdater(`echo upgraded`)
 
-	got := Execute(u, &Broker{}, func(string) {})
+	got := executeHooked(u, &Broker{}, func(string) {}, askpassHooks{})
 	if !got.Succeeded {
 		t.Fatalf("command failed: %+v", got)
 	}
@@ -481,10 +483,6 @@ func TestAskpassSuccessHasNoHint(t *testing.T) {
 }
 
 func TestAskpassRespectsUserHelper(t *testing.T) {
-	previousTTY := askpassPromptTTY
-	askpassPromptTTY = func() bool { return false }
-	t.Cleanup(func() { askpassPromptTTY = previousTTY })
-
 	dir := t.TempDir()
 	helper := filepath.Join(dir, "askpass")
 	if err := os.WriteFile(helper, []byte("#!/bin/sh\nprintf 'from-user-helper\\n'\n"), 0o755); err != nil {
@@ -498,8 +496,9 @@ func TestAskpassRespectsUserHelper(t *testing.T) {
 		return "unused", nil
 	}}
 	u := askpassUpdater(`"$SUDO_ASKPASS" >/dev/null; printf 'helper-ran\n'`)
+	hooks := askpassHooks{promptTTY: func() bool { return false }}
 
-	got := Execute(u, broker, func(string) {})
+	got := executeHooked(u, broker, func(string) {}, hooks)
 	if !got.Succeeded || prompts.Load() != 0 {
 		t.Fatalf("user askpass helper was not used: %+v prompts=%d", got, prompts.Load())
 	}
@@ -508,19 +507,70 @@ func TestAskpassRespectsUserHelper(t *testing.T) {
 	}
 }
 
-func TestAskpassHintExplainsVerificationFailure(t *testing.T) {
-	previous := verifyAskpass
-	verifyAskpass = func(askpass.Peer, int) error {
-		return errors.New("sudo is outside the command session")
+func TestKeepAskpassUsesUserHelper(t *testing.T) {
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "askpass")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nprintf 'from-user-helper\\n'\n"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { verifyAskpass = previous })
+	t.Setenv("SUDO_ASKPASS", helper)
+
+	u := askpassUpdater(`"$SUDO_ASKPASS" >/dev/null; printf 'helper-ran\n'`)
+	hooks := askpassHooks{
+		promptTTY:   func() bool { return true },
+		keepAskpass: func() bool { return true },
+	}
+
+	got := executeHooked(u, &Broker{}, func(string) {}, hooks)
+	if !got.Succeeded || !strings.Contains(got.Output, "helper-ran") {
+		t.Fatalf("user helper was not kept: %+v", got)
+	}
+}
+
+func TestSudoAskpassReasonShowsDetail(t *testing.T) {
+	for _, tc := range []struct{ detail, want string }{
+		{"", "administrator access"},
+		{"brew upgrade --cask --greedy", "brew upgrade --cask --greedy"},
+		{"/usr/bin/xargs -0 -- /bin/rm -r -f --", "/usr/bin/xargs"},
+	} {
+		got := sudoAskpassReason(tc.detail)
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("sudoAskpassReason(%q) = %q, want it to contain %q", tc.detail, got, tc.want)
+		}
+	}
+}
+
+func TestAskpassHintLocalizedSudoFailure(t *testing.T) {
 	t.Setenv("SUDO_ASKPASS", "")
+	u := askpassUpdater("echo 'sudo: mot de passe requis' >&2; echo 'Error: cask: Failure while executing; `/usr/bin/sudo -A -E -- /bin/rm` exited with 1.' >&2; exit 1")
 
+	got := executeHooked(u, &Broker{}, func(string) {}, askpassHooks{})
+	if !strings.Contains(got.Output, "hint: Homebrew needed sudo") {
+		t.Fatalf("localized sudo failure did not produce the hint: %q", got.Output)
+	}
+}
+
+func TestAskpassHintAfterServedPassword(t *testing.T) {
+	t.Setenv("SUDO_ASKPASS", "")
+	broker := &Broker{prompt: func(context.Context, string) (string, error) { return "pw", nil }}
+	u := askpassUpdater("\"$SUDO_ASKPASS\" >/dev/null; echo 'Error: cask: Failure while executing; `/usr/bin/sudo -A -E -- /bin/rm` exited with 1.' >&2; exit 1")
+
+	got := executeHooked(u, broker, func(string) {}, askpassHooks{verify: acceptPeer})
+	if !strings.Contains(got.Output, "after a password was supplied") {
+		t.Fatalf("served-password failure did not explain itself: %q", got.Output)
+	}
+}
+
+func TestAskpassHintExplainsVerificationFailure(t *testing.T) {
+	t.Setenv("SUDO_ASKPASS", "")
 	u := askpassUpdater(`if "$SUDO_ASKPASS" 'Password:' >/dev/null 2>&1; then printf 'granted\n'; else echo "sudo: a password is required" >&2; exit 1; fi`)
+	hooks := askpassHooks{verify: func(askpass.Peer, int) error {
+		return errors.New("sudo is outside the command session")
+	}}
 
-	got := Execute(u, &Broker{prompt: func(context.Context, string) (string, error) {
+	got := executeHooked(u, &Broker{prompt: func(context.Context, string) (string, error) {
 		return "unused", nil
-	}}, func(string) {})
+	}}, func(string) {}, hooks)
 	if got.Succeeded {
 		t.Fatalf("command unexpectedly succeeded: %+v", got)
 	}
@@ -532,10 +582,6 @@ func TestAskpassHintExplainsVerificationFailure(t *testing.T) {
 }
 
 func TestAskpassOverridesUserHelperWhenItCanPrompt(t *testing.T) {
-	previousTTY := askpassPromptTTY
-	askpassPromptTTY = func() bool { return true }
-	t.Cleanup(func() { askpassPromptTTY = previousTTY })
-	allowAskpass(t)
 	t.Setenv("SUDO_ASKPASS", "/nonexistent/user-askpass")
 
 	var prompts atomic.Int32
@@ -544,8 +590,9 @@ func TestAskpassOverridesUserHelperWhenItCanPrompt(t *testing.T) {
 		return "s3cret", nil
 	}}
 	u := askpassUpdater(`pw="$("$SUDO_ASKPASS" 'Password:')"; printf 'got:%s\n' "$pw"`)
+	hooks := askpassHooks{verify: acceptPeer, promptTTY: func() bool { return true }}
 
-	got := Execute(u, broker, func(string) {})
+	got := executeHooked(u, broker, func(string) {}, hooks)
 	if !got.Succeeded {
 		t.Fatalf("askpass command failed: %+v", got)
 	}
@@ -559,7 +606,6 @@ func TestAskpassOverridesUserHelperWhenItCanPrompt(t *testing.T) {
 
 func TestAskpassPromptStopsWithCommand(t *testing.T) {
 	t.Setenv("SUDO_ASKPASS", "")
-	allowAskpass(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	prompted := make(chan struct{})
 	broker := &Broker{prompt: func(promptCtx context.Context, _ string) (string, error) {
@@ -568,11 +614,12 @@ func TestAskpassPromptStopsWithCommand(t *testing.T) {
 		return "", promptCtx.Err()
 	}}
 	u := askpassUpdater(`"$SUDO_ASKPASS" 'Password:'; exit 0`)
+	hooks := askpassHooks{verify: acceptPeer}
 
 	var result Result
 	var run errgroup.Group
 	run.Go(func() error {
-		result = ExecuteContext(ctx, u, broker, nil)
+		result = executeContext(ctx, u, broker, nil, hooks)
 		return nil
 	})
 	started, stopStart := context.WithTimeout(t.Context(), 5*time.Second)
@@ -600,5 +647,41 @@ func TestAskpassPromptStopsWithCommand(t *testing.T) {
 	}
 	if !result.Cancelled {
 		t.Fatalf("result = %+v, want cancelled", result)
+	}
+}
+
+func TestBrokerAskReusesVerifiedPasswordOnce(t *testing.T) {
+	var prompts atomic.Int32
+	broker := &Broker{
+		password: "cached",
+		prompt: func(context.Context, string) (string, error) {
+			prompts.Add(1)
+			return "fresh", nil
+		},
+	}
+	first, err := broker.ask(t.Context(), "reason")
+	if err != nil || first != "cached" {
+		t.Fatalf("first ask = %q, %v; want the verified password", first, err)
+	}
+	second, err := broker.ask(t.Context(), "reason")
+	if err != nil || second != "fresh" {
+		t.Fatalf("second ask = %q, %v; want a fresh prompt", second, err)
+	}
+	if prompts.Load() != 1 {
+		t.Fatalf("prompt called %d times, want 1", prompts.Load())
+	}
+}
+
+func TestBrokerAskWithoutCachePrompts(t *testing.T) {
+	var prompts atomic.Int32
+	broker := &Broker{prompt: func(context.Context, string) (string, error) {
+		prompts.Add(1)
+		return "fresh", nil
+	}}
+	if reuse, err := broker.ask(t.Context(), "reason"); err != nil || reuse != "fresh" {
+		t.Fatalf("ask = %q, %v", reuse, err)
+	}
+	if prompts.Load() != 1 {
+		t.Fatalf("prompt called %d times, want 1", prompts.Load())
 	}
 }

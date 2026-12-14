@@ -42,7 +42,7 @@ func serve(t *testing.T, session *Session, prompt PromptFunc, verify func(Peer, 
 	ctx, cancel := context.WithCancel(t.Context())
 	var group errgroup.Group
 	group.Go(func() error {
-		session.Serve(ctx, os.Getpid(), prompt, verify)
+		session.Serve(ctx, os.Getpid(), "", prompt, verify)
 		return nil
 	})
 	t.Cleanup(func() {
@@ -249,6 +249,93 @@ func TestLookupProcessReadsOwnIdentity(t *testing.T) {
 	}
 	if info.Comm == "" {
 		t.Fatal("process name is empty")
+	}
+}
+
+func TestPickDetailFallsBackToCommand(t *testing.T) {
+	if got := pickDetail(-1, "brew upgrade --cask --greedy"); got != "brew upgrade --cask --greedy" {
+		t.Fatalf("pickDetail() = %q, want the fallback command", got)
+	}
+	if got := pickDetail(-1, ""); got != "" {
+		t.Fatalf("pickDetail() = %q, want empty", got)
+	}
+}
+
+func TestSessionServedCounter(t *testing.T) {
+	session := newTestSession(t)
+	serve(t, session, func(context.Context, string) (string, error) { return "s3cret", nil }, acceptAll)
+
+	if got := session.Served(); got != 0 {
+		t.Fatalf("Served() = %d before a request, want 0", got)
+	}
+	if got := request(t, session); got != "s3cret" {
+		t.Fatalf("password = %q, want s3cret", got)
+	}
+	if got := session.Served(); got != 1 {
+		t.Fatalf("Served() = %d after a request, want 1", got)
+	}
+}
+
+func TestSessionStopsAfterPromptFailureLimit(t *testing.T) {
+	session := newTestSession(t)
+	var calls atomic.Int32
+	serve(t, session, func(context.Context, string) (string, error) {
+		calls.Add(1)
+		return "", errors.New("no terminal")
+	}, acceptAll)
+
+	for range maxPromptFailures + 2 {
+		if got := request(t, session); got != "" {
+			t.Fatalf("failed prompt returned %q", got)
+		}
+	}
+	if got := calls.Load(); got != maxPromptFailures {
+		t.Fatalf("prompt called %d times, want %d", got, maxPromptFailures)
+	}
+	if failure := session.Failure(); failure == nil || !strings.Contains(failure.Error(), "too many") {
+		t.Fatalf("failure = %v", failure)
+	}
+}
+
+func TestSweepStaleRemovesOldSessions(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("TMPDIR", base)
+	old := filepath.Join(base, sessionPrefix+"old")
+	fresh := filepath.Join(base, sessionPrefix+"fresh")
+	other := filepath.Join(base, "unrelated")
+	for _, dir := range []string{old, fresh, other} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+	SweepStale(time.Hour)
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("stale session still present: %v", err)
+	}
+	for _, dir := range []string{fresh, other} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("SweepStale removed %s: %v", dir, err)
+		}
+	}
+}
+
+func TestNewSessionFallsBackFromLongTempPath(t *testing.T) {
+	deep := filepath.Join(t.TempDir(), strings.Repeat("d", 80))
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", deep)
+	session, err := NewSession("/bin/true")
+	if err != nil {
+		t.Fatalf("NewSession() with a long TMPDIR = %v", err)
+	}
+	defer session.Close()
+	if path := session.socketPath(); len(path) >= maxSocketPath {
+		t.Fatalf("socket path is still too long (%d): %s", len(path), path)
 	}
 }
 
