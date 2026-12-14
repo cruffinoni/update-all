@@ -220,6 +220,22 @@ func TestIsHelper(t *testing.T) {
 	}
 }
 
+func TestProcNameStopsAtFirstNUL(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"sudo", "sudo"},
+		{"sudo\x00", "sudo"},
+		{"sudo\x00session\x00rap", "sudo"},
+		{"\x00junk", ""},
+	} {
+		if got := procName([]byte(tc.raw)); got != tc.want {
+			t.Errorf("procName(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
 func TestLookupProcessReadsOwnIdentity(t *testing.T) {
 	info, err := lookupProcess(os.Getpid())
 	if err != nil {

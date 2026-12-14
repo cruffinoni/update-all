@@ -33,7 +33,7 @@ func lookupProcess(pid int) (processInfo, error) {
 	return processInfo{
 		PID:      int(info.Proc.P_pid),
 		PPID:     int(info.Eproc.Ppid),
-		Comm:     string(bytes.TrimRight(info.Proc.P_comm[:], "\x00")),
+		Comm:     procName(info.Proc.P_comm[:]),
 		SavedUID: info.Eproc.Pcred.P_svuid,
 	}, nil
 }

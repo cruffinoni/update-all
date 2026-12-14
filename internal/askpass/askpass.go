@@ -9,6 +9,7 @@ package askpass
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -173,6 +174,16 @@ func debugf(format string, args ...any) {
 	if debugEnabled() {
 		fmt.Fprintf(os.Stderr, "askpass: "+format+"\n", args...)
 	}
+}
+
+// procName returns the NUL-terminated name from a fixed-size kernel buffer.
+// Darwin does not zero-pad p_comm after the terminator, so the tail can hold
+// unrelated bytes; everything after the first NUL is not part of the name.
+func procName(raw []byte) string {
+	if end := bytes.IndexByte(raw, 0); end >= 0 {
+		raw = raw[:end]
+	}
+	return string(raw)
 }
 
 // sameExecutable reports whether pid runs this update-all binary, so a
