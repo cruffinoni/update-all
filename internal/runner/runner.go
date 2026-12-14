@@ -260,6 +260,20 @@ func sudoAskpassReason(detail string) string {
 // exercise the protocol without a setuid-root sudo.
 var verifyAskpass = askpass.VerifyPeer
 
+// askpassPromptTTY reports whether update-all can prompt on the controlling
+// terminal. Tests replace it to make the user-helper fallback deterministic.
+var askpassPromptTTY = hasControllingTerminal
+
+// hasControllingTerminal reports whether the password prompt can open /dev/tty.
+func hasControllingTerminal() bool {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	_ = tty.Close()
+	return true
+}
+
 // looksLikePrompt reports whether text asks a yes/no question, whether or not
 // the tool terminated the line before reading the answer.
 func looksLikePrompt(text string) bool {
@@ -387,9 +401,10 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, broker *
 	}
 	overrides := append([]string(nil), u.Env...)
 	var session *askpass.Session
-	// Respect an askpass program the user configured themselves; otherwise
-	// route sudo's helper through this binary.
-	if askpassMode && os.Getenv("SUDO_ASKPASS") == "" {
+	// Route sudo through this binary whenever update-all can prompt. Only fall
+	// back to a user-configured askpass program in a headless run, where that
+	// program may be the only way to obtain the password.
+	if askpassMode && (os.Getenv("SUDO_ASKPASS") == "" || askpassPromptTTY()) {
 		exe, exeErr := os.Executable()
 		if exeErr != nil {
 			return fmt.Sprintf("prepare sudo askpass helper: %v", exeErr), 1, false

@@ -93,7 +93,9 @@ not.
 On macOS, a cask upgrade can require sudo on its own: Homebrew removes the old
 cask files with `sudo`, for example when upgrading Miniconda. The brew upgrade
 commands therefore run in a dedicated session without a controlling terminal,
-and update-all provides itself as Homebrew's `SUDO_ASKPASS` helper. Nothing is
+and update-all provides itself as Homebrew's `SUDO_ASKPASS` helper whenever it
+can prompt on a terminal, even if `SUDO_ASKPASS` is already set. A headless run
+falls back to the configured askpass program. Nothing is
 asked up front; when sudo requests a password, update-all pauses the dashboard,
 prompts without echo for each request sudo makes, and the upgrade continues.
 The request is only answered when the connecting process is this very binary

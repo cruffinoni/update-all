@@ -481,6 +481,10 @@ func TestAskpassSuccessHasNoHint(t *testing.T) {
 }
 
 func TestAskpassRespectsUserHelper(t *testing.T) {
+	previousTTY := askpassPromptTTY
+	askpassPromptTTY = func() bool { return false }
+	t.Cleanup(func() { askpassPromptTTY = previousTTY })
+
 	dir := t.TempDir()
 	helper := filepath.Join(dir, "askpass")
 	if err := os.WriteFile(helper, []byte("#!/bin/sh\nprintf 'from-user-helper\\n'\n"), 0o755); err != nil {
@@ -524,6 +528,32 @@ func TestAskpassHintExplainsVerificationFailure(t *testing.T) {
 		if !strings.Contains(got.Output, want) {
 			t.Fatalf("output missing %q: %q", want, got.Output)
 		}
+	}
+}
+
+func TestAskpassOverridesUserHelperWhenItCanPrompt(t *testing.T) {
+	previousTTY := askpassPromptTTY
+	askpassPromptTTY = func() bool { return true }
+	t.Cleanup(func() { askpassPromptTTY = previousTTY })
+	allowAskpass(t)
+	t.Setenv("SUDO_ASKPASS", "/nonexistent/user-askpass")
+
+	var prompts atomic.Int32
+	broker := &Broker{prompt: func(context.Context, string) (string, error) {
+		prompts.Add(1)
+		return "s3cret", nil
+	}}
+	u := askpassUpdater(`pw="$("$SUDO_ASKPASS" 'Password:')"; printf 'got:%s\n' "$pw"`)
+
+	got := Execute(u, broker, func(string) {})
+	if !got.Succeeded {
+		t.Fatalf("askpass command failed: %+v", got)
+	}
+	if prompts.Load() != 1 {
+		t.Fatalf("prompt called %d times, want 1", prompts.Load())
+	}
+	if !strings.Contains(got.Output, "got:********") || strings.Contains(got.Output, "s3cret") {
+		t.Fatalf("built-in helper was not used or did not redact: %q", got.Output)
 	}
 }
 
