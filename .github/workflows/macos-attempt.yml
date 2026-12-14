@@ -1,0 +1,57 @@
+name: macOS test attempt
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        required: true
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+          - macos-15-intel
+          - macos-26-intel
+      sha:
+        description: Exact commit to test
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      runner:
+        required: true
+        type: string
+      sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27.2"
+          cache: true
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l cmd internal)"
+          if [ -n "$unformatted" ]; then
+            printf 'Unformatted files:\n%s\n' "$unformatted"
+            exit 1
+          fi
+      - name: Vet
+        run: go vet ./...
+      - name: Build
+        run: go build ./...
+      - name: Test with the race detector
+        run: go test -race ./...
+      - name: Smoke tests
+        run: go test -tags smoke -count=1 ./internal/smoke
