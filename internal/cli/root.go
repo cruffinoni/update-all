@@ -120,6 +120,8 @@ func run(ctx context.Context, options config.Options, version string) error {
 	ctx, cancel := interruptContext(ctx)
 	defer cancel()
 	color := ui.Enabled(ui.ParseColor(options.Color), os.Stdout)
+	// Clean up askpass sessions left behind by a killed run.
+	runner.SweepAskpass(24 * time.Hour)
 
 	if selfUpdateCheckEnabled(isReleaseBuild(), runner.IsTerminal(), os.Getenv(selfupdate.SkipEnv)) {
 		if update, declined := selfupdate.AskUpdate(ctx, version); update {

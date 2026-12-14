@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/cruffinoni/goreleasekit/buildinfo"
 	"golang.org/x/sys/unix"
 )
 
@@ -14,6 +15,9 @@ import (
 // invoking user inside the command's session, and only when the process opts
 // in through UPDATE_ALL_ASKPASS_STUB. Never use this tag for release builds.
 func VerifyPeer(peer Peer, commandPID int) error {
+	if buildinfo.IsRelease() {
+		return fmt.Errorf("%w: relaxed askpass verification is disabled in release builds", ErrUnverified)
+	}
 	if os.Getenv("UPDATE_ALL_ASKPASS_STUB") != "1" {
 		return fmt.Errorf("%w: askpassstub build is not enabled for this process", ErrUnverified)
 	}

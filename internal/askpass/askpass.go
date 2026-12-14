@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -32,11 +33,19 @@ const (
 
 	// maxRequests caps how many passwords one command may request, so a broken
 	// command cannot keep prompting forever.
-	maxRequests = 16
-	// requestTimeout bounds connecting and reading a password in the helper.
+	maxRequests = 32
+	// maxPromptFailures caps consecutive prompts that produced no password.
+	maxPromptFailures = 8
+	// requestTimeout bounds connecting and reading a password in the helper. It
+	// matches sudo's own password timeout.
 	requestTimeout = 5 * time.Minute
 	// writeTimeout bounds delivering a password to the waiting sudo helper.
 	writeTimeout = 10 * time.Second
+	// maxSocketPath keeps the Unix socket inside sun_path limits on macOS (104)
+	// and Linux (108) with a small margin.
+	maxSocketPath = 100
+	// sessionPrefix names the private per-command session directories.
+	sessionPrefix = "update-all-sudo-"
 )
 
 // ErrNoPassword reports that the helper received no password.
@@ -74,13 +83,14 @@ type Session struct {
 	closeOnce sync.Once
 	mu        sync.Mutex
 	requests  int
+	failures  int
+	served    int
 	failure   error
 }
 
-// NewSession creates a private directory and binds the request socket under
-// it. exe is the update-all binary that sudo will execute as the helper.
-func NewSession(exe string) (*Session, error) {
-	dir, err := os.MkdirTemp("", "update-all-sudo-")
+// newSessionIn creates the private directory under base.
+func newSessionIn(base, exe string) (*Session, error) {
+	dir, err := os.MkdirTemp(base, sessionPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -92,10 +102,14 @@ func NewSession(exe string) (*Session, error) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return cleanup(err)
 	}
+	socket := filepath.Join(dir, SocketName)
+	if len(socket) >= maxSocketPath {
+		return cleanup(fmt.Errorf("askpass socket path is too long: %s", socket))
+	}
 	if err := os.Symlink(exe, session.helper); err != nil {
 		return cleanup(fmt.Errorf("link askpass helper: %w", err))
 	}
-	address, err := net.ResolveUnixAddr("unix", filepath.Join(dir, SocketName))
+	address, err := net.ResolveUnixAddr("unix", socket)
 	if err != nil {
 		return cleanup(err)
 	}
@@ -105,6 +119,75 @@ func NewSession(exe string) (*Session, error) {
 	}
 	session.listener = listener
 	return session, nil
+}
+
+// tempDirs returns the temporary directories used for askpass sessions, with a
+// short fallback so a long or unwritable TMPDIR cannot break the socket path.
+func tempDirs() []string {
+	dirs := []string{os.TempDir()}
+	if filepath.Clean(dirs[0]) != "/tmp" {
+		dirs = append(dirs, "/tmp")
+	}
+	return dirs
+}
+
+// NewSession creates a private directory and binds the request socket under
+// it. exe is the update-all binary that sudo will execute as the helper.
+func NewSession(exe string) (*Session, error) {
+	var firstErr error
+	for _, base := range tempDirs() {
+		session, err := newSessionIn(base, exe)
+		if err == nil {
+			return session, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		firstErr = errors.New("no writable temporary directory")
+	}
+	return nil, firstErr
+}
+
+// ownedByCurrentUser reports whether info belongs to the running user.
+func ownedByCurrentUser(info os.FileInfo) bool {
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		return int(stat.Uid) == os.Getuid()
+	}
+	return true
+}
+
+// SweepStale removes askpass session directories older than age that belong to
+// the current user. Active sessions are newer and are left alone.
+func SweepStale(age time.Duration) {
+	if age <= 0 {
+		return
+	}
+	cutoff := time.Now().Add(-age)
+	for _, base := range tempDirs() {
+		entries, err := os.ReadDir(base)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), sessionPrefix) {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil || !info.ModTime().Before(cutoff) || !ownedByCurrentUser(info) {
+				continue
+			}
+			_ = os.RemoveAll(filepath.Join(base, entry.Name()))
+		}
+	}
+}
+
+// Served returns how many passwords were delivered to verified callers.
+func (s *Session) Served() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.served
 }
 
 // AskpassPath returns the executable path to hand sudo as SUDO_ASKPASS.
@@ -124,20 +207,31 @@ func (s *Session) reserveRequest() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.requests >= maxRequests {
-		if s.failure == nil {
-			s.failure = errors.New("too many sudo password requests")
-		}
+		s.failure = errors.New("too many sudo password requests")
+		return false
+	}
+	if s.failures >= maxPromptFailures {
+		s.failure = errors.New("too many failed sudo password prompts")
 		return false
 	}
 	s.requests++
 	return true
 }
 
-// recordFailure keeps the last prompt error for the command's report.
+// recordFailure keeps the last refusal error for the command's report.
 func (s *Session) recordFailure(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failure = err
+}
+
+// recordPromptFailure keeps the last prompt error and counts the failure
+// streak, so a broken prompt cannot ask forever.
+func (s *Session) recordPromptFailure(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failure = err
+	s.failures++
 }
 
 // clearFailure forgets an earlier prompt error after a request succeeded.
@@ -145,6 +239,7 @@ func (s *Session) clearFailure() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failure = nil
+	s.failures = 0
 }
 
 // peerFromConn reads the operating system's peer credentials for conn.
@@ -184,6 +279,21 @@ func procName(raw []byte) string {
 		raw = raw[:end]
 	}
 	return string(raw)
+}
+
+// privilegedSudo reports whether path is a setuid-root sudo executable.
+func privilegedSudo(path string) bool {
+	if filepath.Base(path) != "sudo" {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSetuid == 0 {
+		return false
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Uid != 0 {
+		return false
+	}
+	return true
 }
 
 // sameExecutable reports whether pid runs this update-all binary, so a
@@ -253,16 +363,35 @@ func sudoRequestDetail(pid int) string {
 	return sanitizeDetail(strings.Join(args[start:], " "))
 }
 
+// pickDetail returns the sudo command when it can be read, else the command
+// that triggered the request.
+func pickDetail(sudoPID int, fallback string) string {
+	if detail := sudoRequestDetail(sudoPID); detail != "" {
+		return detail
+	}
+	return sanitizeDetail(fallback)
+}
+
+// handler carries the dependencies for one command's verified requests.
+type handler struct {
+	commandPID int
+	fallback   string
+	prompt     PromptFunc
+	verify     func(Peer, int) error
+}
+
 // handle answers one helper connection or drops it without disclosing whether
 // the password was requested.
-func (s *Session) handle(ctx context.Context, conn *net.UnixConn, commandPID int, prompt PromptFunc, verify func(Peer, int) error) {
+func (s *Session) handle(ctx context.Context, conn *net.UnixConn, h handler) {
 	defer conn.Close()
 	peer, err := peerFromConn(conn)
 	if err != nil {
+		s.recordFailure(fmt.Errorf("read askpass caller credentials: %w", err))
 		debugf("peer credentials: %v", err)
 		return
 	}
 	if peer.UID != uint32(os.Getuid()) {
+		s.recordFailure(errors.New("askpass caller runs as another user"))
 		debugf("peer %d uid %d does not match %d", peer.PID, peer.UID, os.Getuid())
 		return
 	}
@@ -278,7 +407,7 @@ func (s *Session) handle(ctx context.Context, conn *net.UnixConn, commandPID int
 		s.recordFailure(errors.New("askpass helper executable does not match update-all"))
 		return
 	}
-	if err := verify(peer, commandPID); err != nil {
+	if err := h.verify(peer, h.commandPID); err != nil {
 		s.recordFailure(err)
 		debugf("peer %d: %v", peer.PID, err)
 		return
@@ -286,28 +415,31 @@ func (s *Session) handle(ctx context.Context, conn *net.UnixConn, commandPID int
 	if !s.reserveRequest() {
 		return
 	}
-	detail := ""
+	sudoPID := -1
 	if helper, lookupErr := lookupProcess(peer.PID); lookupErr == nil {
-		detail = sudoRequestDetail(helper.PPID)
+		sudoPID = helper.PPID
 	}
-	password, err := prompt(ctx, detail)
+	password, err := h.prompt(ctx, pickDetail(sudoPID, h.fallback))
 	if err != nil {
-		s.recordFailure(err)
+		s.recordPromptFailure(err)
 		return
 	}
 	if password == "" {
-		s.recordFailure(ErrNoPassword)
+		s.recordPromptFailure(ErrNoPassword)
 		return
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	_, _ = io.WriteString(conn, password+"\n")
+	s.mu.Lock()
+	s.served++
+	s.mu.Unlock()
 	s.clearFailure()
 }
 
 // Serve answers verified password requests until ctx is cancelled or the
 // session is closed. verify authenticates a caller against the command's
 // session; nil means VerifyPeer.
-func (s *Session) Serve(ctx context.Context, commandPID int, prompt PromptFunc, verify func(Peer, int) error) {
+func (s *Session) Serve(ctx context.Context, commandPID int, fallback string, prompt PromptFunc, verify func(Peer, int) error) {
 	if verify == nil {
 		verify = VerifyPeer
 	}
@@ -318,7 +450,7 @@ func (s *Session) Serve(ctx context.Context, commandPID int, prompt PromptFunc, 
 		if err != nil {
 			return
 		}
-		s.handle(ctx, conn, commandPID, prompt, verify)
+		s.handle(ctx, conn, handler{commandPID: commandPID, fallback: fallback, prompt: prompt, verify: verify})
 	}
 }
 
