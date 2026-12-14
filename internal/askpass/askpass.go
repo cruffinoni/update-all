@@ -162,6 +162,19 @@ func peerFromConn(conn *net.UnixConn) (Peer, error) {
 	return peer, credErr
 }
 
+// debugEnabled reports whether refused askpass requests should be explained on
+// stderr.
+func debugEnabled() bool {
+	return os.Getenv("UPDATE_ALL_ASKPASS_DEBUG") == "1"
+}
+
+// debugf explains a refused request when debugging is enabled.
+func debugf(format string, args ...any) {
+	if debugEnabled() {
+		fmt.Fprintf(os.Stderr, "askpass: "+format+"\n", args...)
+	}
+}
+
 // sameExecutable reports whether pid runs this update-all binary, so a
 // replaced or forged askpass helper cannot receive the password.
 func sameExecutable(pid int) bool {
@@ -234,16 +247,29 @@ func sudoRequestDetail(pid int) string {
 func (s *Session) handle(ctx context.Context, conn *net.UnixConn, commandPID int, prompt PromptFunc, verify func(Peer, int) error) {
 	defer conn.Close()
 	peer, err := peerFromConn(conn)
-	if err != nil || peer.UID != uint32(os.Getuid()) {
+	if err != nil {
+		debugf("peer credentials: %v", err)
+		return
+	}
+	if peer.UID != uint32(os.Getuid()) {
+		debugf("peer %d uid %d does not match %d", peer.PID, peer.UID, os.Getuid())
 		return
 	}
 	// Only the helper binary itself may collect the password. A cask script
 	// can rewrite SUDO_ASKPASS inside the session directory, so a caller that
 	// merely descends from sudo is not enough.
 	if !sameExecutable(peer.PID) {
+		if debugEnabled() {
+			peerPath, peerErr := processExecutable(peer.PID)
+			self, selfErr := os.Executable()
+			debugf("peer %d executable %q (err %v), want %q (err %v)", peer.PID, peerPath, peerErr, self, selfErr)
+		}
+		s.recordFailure(errors.New("askpass helper executable does not match update-all"))
 		return
 	}
 	if err := verify(peer, commandPID); err != nil {
+		s.recordFailure(err)
+		debugf("peer %d: %v", peer.PID, err)
 		return
 	}
 	if !s.reserveRequest() {

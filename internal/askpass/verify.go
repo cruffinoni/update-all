@@ -32,14 +32,14 @@ func VerifyPeer(peer Peer, commandPID int) error {
 		return fmt.Errorf("%w: %w", ErrUnverified, err)
 	}
 	if sudo.Comm != "sudo" || sudo.SavedUID != 0 {
-		return fmt.Errorf("%w: caller parent %q is not setuid-root sudo", ErrUnverified, sudo.Comm)
+		return fmt.Errorf("%w: caller parent %q (saved uid %d) is not setuid-root sudo", ErrUnverified, sudo.Comm, sudo.SavedUID)
 	}
 	sudoSession, err := unix.Getsid(sudo.PID)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrUnverified, err)
 	}
 	if sudoSession != commandSession {
-		return fmt.Errorf("%w: sudo is outside the command session", ErrUnverified)
+		return fmt.Errorf("%w: sudo session %d, command session %d", ErrUnverified, sudoSession, commandSession)
 	}
 	return nil
 }

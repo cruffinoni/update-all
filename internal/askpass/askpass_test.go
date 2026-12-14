@@ -115,8 +115,8 @@ func TestSessionRejectsUnverifiedCaller(t *testing.T) {
 	if got := calls.Load(); got != 0 {
 		t.Fatalf("prompt called %d times for a rejected caller", got)
 	}
-	if failure := session.Failure(); failure != nil {
-		t.Fatalf("rejection recorded as prompt failure: %v", failure)
+	if failure := session.Failure(); !errors.Is(failure, ErrUnverified) {
+		t.Fatalf("failure = %v, want ErrUnverified so the report can explain it", failure)
 	}
 }
 

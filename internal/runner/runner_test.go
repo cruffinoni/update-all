@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -500,6 +501,29 @@ func TestAskpassRespectsUserHelper(t *testing.T) {
 	}
 	if !strings.Contains(got.Output, "helper-ran") {
 		t.Fatalf("command did not run with the user helper: %q", got.Output)
+	}
+}
+
+func TestAskpassHintExplainsVerificationFailure(t *testing.T) {
+	previous := verifyAskpass
+	verifyAskpass = func(askpass.Peer, int) error {
+		return errors.New("sudo is outside the command session")
+	}
+	t.Cleanup(func() { verifyAskpass = previous })
+	t.Setenv("SUDO_ASKPASS", "")
+
+	u := askpassUpdater(`if "$SUDO_ASKPASS" 'Password:' >/dev/null 2>&1; then printf 'granted\n'; else echo "sudo: a password is required" >&2; exit 1; fi`)
+
+	got := Execute(u, &Broker{prompt: func(context.Context, string) (string, error) {
+		return "unused", nil
+	}}, func(string) {})
+	if got.Succeeded {
+		t.Fatalf("command unexpectedly succeeded: %+v", got)
+	}
+	for _, want := range []string{"reason: sudo is outside the command session", "Run the failing brew command directly"} {
+		if !strings.Contains(got.Output, want) {
+			t.Fatalf("output missing %q: %q", want, got.Output)
+		}
 	}
 }
 
