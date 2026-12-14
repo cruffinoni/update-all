@@ -326,6 +326,46 @@ func TestPrintSummaryKeepsCleanRunGreen(t *testing.T) {
 	}
 }
 
+func TestPrintFailuresShowsFailedCommandOutput(t *testing.T) {
+	result := Result{
+		Label:      "BREW",
+		ExitCode:   1,
+		ErrorLines: 2,
+		Output:     "earlier\nnoise from doctor\nmore noise\n",
+		Failure:    &CommandFailure{Command: "brew upgrade --cask --greedy", ExitCode: 1, Output: "line1\nerror: boom\n"},
+	}
+	var out bytes.Buffer
+	PrintFailures(&out, []Result{result}, false)
+	text := out.String()
+	if !strings.Contains(text, "✗ BREW — exit 1 · brew upgrade --cask --greedy") {
+		t.Fatalf("failure header does not name the failed command:\n%s", text)
+	}
+	if !strings.Contains(text, "error: boom") {
+		t.Fatalf("failure tail missing the failing command output:\n%s", text)
+	}
+	if strings.Contains(text, "noise from doctor") {
+		t.Fatalf("failure tail fell back to the combined output:\n%s", text)
+	}
+}
+
+func TestExecuteContextRecordsFirstFailedCommand(t *testing.T) {
+	u := updater.Updater{
+		Label:    "BREW",
+		Commands: []string{"echo first output; exit 3", "echo later noise; exit 0", "echo even later"},
+		Check:    func(context.Context) error { return nil },
+	}
+	got := ExecuteContext(t.Context(), u, &Broker{}, nil)
+	if got.Failure == nil {
+		t.Fatalf("result has no failure record: %+v", got)
+	}
+	if got.Failure.Command != "echo first output; exit 3" || got.Failure.ExitCode != 3 {
+		t.Fatalf("failure = %+v, want the first command with exit 3", got.Failure)
+	}
+	if strings.Contains(got.Failure.Output, "later noise") {
+		t.Fatalf("failure output contains a later command: %q", got.Failure.Output)
+	}
+}
+
 func TestPrintFailuresColorsHeaderOnly(t *testing.T) {
 	var out bytes.Buffer
 	PrintFailures(&out, []Result{{Label: "BREW", ExitCode: 1, Output: "step\nerror: boom", ErrorLines: 1}}, true)
@@ -334,6 +374,27 @@ func TestPrintFailuresColorsHeaderOnly(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "\n  error: boom\n") {
 		t.Fatalf("error tail missing or recolored:\n%q", out.String())
+	}
+}
+
+func TestBrewNoteReportsHomebrew7CaskUpgrade(t *testing.T) {
+	output := "==> Upgrading miniconda\n  py314_26.9.4-1 -> py314_26.10.0-0\n🍺  miniconda was successfully upgraded!\n"
+	if got := (Result{Label: "BREW", Output: output, Succeeded: true}).Note(); got != "1 cask upgraded" {
+		t.Fatalf("Note() = %q, want %q", got, "1 cask upgraded")
+	}
+}
+
+func TestBrewNoteCountsSuccessLines(t *testing.T) {
+	output := "🍺  miniconda was successfully upgraded!\n🍺  another-cask was successfully upgraded!\n"
+	if got := (Result{Label: "BREW", Output: output, Succeeded: true}).Note(); got != "2 casks upgraded" {
+		t.Fatalf("Note() = %q, want %q", got, "2 casks upgraded")
+	}
+}
+
+func TestBrewNotePrefersUpgradeCounts(t *testing.T) {
+	output := "Upgrading 3 outdated packages\n🍺  miniconda was successfully upgraded!\n"
+	if got := (Result{Label: "BREW", Output: output, Succeeded: true}).Note(); got != "3 packages" {
+		t.Fatalf("Note() = %q, want %q", got, "3 packages")
 	}
 }
 

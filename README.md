@@ -48,17 +48,20 @@ update-all update
 | `--jobs N` | Set the maximum number of parallel workers. |
 | `--plain` | Disable the inline progress dashboard and use line output. |
 | `--color MODE` | Colorize results: `auto` (default, interactive terminals only), `always`, or `never`. `auto` honors `NO_COLOR`, `TERM=dumb`, and `CI`. |
+| `--log-file PATH` | Write every tool's complete output to a plain-text log (mode 0600), in addition to the terminal output. |
 | `--uninstall-agent` | Remove a scheduler installed by an earlier version. |
 | `--version`, `-v` | Show the CLI version. |
 | `update` | Update `update-all` from GitHub Releases. |
 
 The final report colors each result green, red for failures, and yellow for cancelled jobs; the check and cross glyphs carry the same information without color. Set `--color=never` or `NO_COLOR=1` to disable it.
 
+Use `--log-file PATH` (or `UPDATE_ALL_LOG_FILE`) to keep the full output of every tool, including lines the dashboard and failure report do not show. The log is truncated on each run, written with mode `0600`, and passwords captured for sudo are redacted. A failed job reports the output of the command that failed, with the command line in the header, instead of the combined tail of the whole job.
+
 On an interactive terminal, `update-all` shows an inline progress dashboard with per-job status, elapsed time, and up to five recent output lines per running job. Use `--plain` or `UPDATE_ALL_PLAIN=1` to force line output; non-interactive output automatically stays line-oriented. Press Ctrl+C to cancel running updates; a second Ctrl+C exits immediately.
 
 Before the dashboard starts, `update-all` probes which tools are installed. If probing takes longer than a moment, an interactive run shows a transient status line on stderr and then a one-line availability summary; timed-out or failed probes are reported there as warnings. `--plain`, `TERM=dumb`, and non-interactive runs skip the status line but keep the warnings.
 
-Use `update-all --help` for help and `update-all completion` to generate shell completion scripts. Options can also be set with environment variables using the `UPDATE_ALL_` prefix, for example `UPDATE_ALL_JOBS=4`. Explicit command-line flags take precedence. There is no config file.
+Use `update-all --help` for help and `update-all completion` to generate shell completion scripts. Options can also be set with environment variables using the `UPDATE_ALL_` prefix, for example `UPDATE_ALL_JOBS=4` or `UPDATE_ALL_LOG_FILE=/tmp/update-all.log`. Explicit command-line flags take precedence. There is no config file.
 
 ## Updates performed
 

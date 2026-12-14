@@ -39,49 +39,94 @@ type Result struct {
 	Description string
 	ErrorLines  int
 	Cancelled   bool
+	// Failure records the first command that exited non-zero, so reports can
+	// show its output instead of the tail of the whole updater run.
+	Failure *CommandFailure
+}
+
+// CommandFailure records the first failing command of an updater run.
+type CommandFailure struct {
+	Command  string
+	ExitCode int
+	Output   string
+}
+
+var (
+	brewUpgradeRE = regexp.MustCompile(`Upgrading (\d+) (?:outdated )?(formulae?|casks?|packages?)`)
+	brewSuccessRE = regexp.MustCompile(`([\w.+-]+) was successfully upgraded!`)
+)
+
+// brewNote summarizes Homebrew output. Homebrew 7 prints cask upgrades as
+// "<cask> was successfully upgraded!" without the legacy count line.
+func brewNote(output string) string {
+	matches := brewUpgradeRE.FindAllStringSubmatch(output, -1)
+	seen := make(map[string]bool, len(matches))
+	parts := make([]string, 0, len(matches))
+	for _, match := range matches {
+		part := match[1] + " " + match[2]
+		if seen[part] {
+			continue
+		}
+		seen[part] = true
+		parts = append(parts, part)
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, ", ")
+	}
+	names := make(map[string]bool)
+	for _, match := range brewSuccessRE.FindAllStringSubmatch(output, -1) {
+		names[match[1]] = true
+	}
+	switch len(names) {
+	case 0:
+		return "no upgrades"
+	case 1:
+		return "1 cask upgraded"
+	default:
+		return fmt.Sprintf("%d casks upgraded", len(names))
+	}
+}
+
+// noteOutput returns the output the note should summarize: the failing
+// command's own output when there is one, else the whole run.
+func (r Result) noteOutput() string {
+	if r.Failure != nil && r.Failure.Output != "" {
+		return r.Failure.Output
+	}
+	return r.Output
 }
 
 // Note summarizes a result in one line for reports.
 func (r Result) Note() string {
-	if r.Output == "" {
+	output := r.noteOutput()
+	if strings.TrimSpace(output) == "" {
 		return "—"
 	}
-	patterns := map[string]*regexp.Regexp{"BREW": regexp.MustCompile(`Upgrading (\d+) (formulae?|casks?)`), "APT": regexp.MustCompile(`(\d+) upgraded`), "NPM": regexp.MustCompile(`changed (\d+) packages?`), "PNPM": regexp.MustCompile(`(\d+) packages? updated`)}
+	if r.Label == "BREW" {
+		return brewNote(output)
+	}
+	patterns := map[string]*regexp.Regexp{"APT": regexp.MustCompile(`(\d+) upgraded`), "NPM": regexp.MustCompile(`changed (\d+) packages?`), "PNPM": regexp.MustCompile(`(\d+) packages? updated`)}
 	if re := patterns[r.Label]; re != nil {
-		matches := re.FindAllStringSubmatch(r.Output, -1)
-		if len(matches) > 0 {
-			if r.Label == "BREW" {
-				seen := make(map[string]bool, len(matches))
-				parts := make([]string, 0, len(matches))
-				for _, match := range matches {
-					part := match[1] + " " + match[2]
-					if seen[part] {
-						continue
-					}
-					seen[part] = true
-					parts = append(parts, part)
-				}
-				return strings.Join(parts, ", ")
-			}
+		if matches := re.FindAllStringSubmatch(output, -1); len(matches) > 0 {
 			if r.Label == "NPM" {
 				return matches[0][1] + " packages changed"
 			}
 			return matches[0][1] + " upgraded"
 		}
-		if r.Label == "BREW" || r.Label == "APT" {
+		if r.Label == "APT" {
 			return "no upgrades"
 		}
 		return "no changes"
 	}
 	if !r.Succeeded {
-		for _, line := range strings.Split(r.Output, "\n") {
+		for _, line := range strings.Split(output, "\n") {
 			if strings.Contains(strings.ToLower(line), "error:") {
 				return strings.TrimSpace(line)
 			}
 		}
 	}
 	lines := 0
-	for _, line := range strings.Split(r.Output, "\n") {
+	for _, line := range strings.Split(output, "\n") {
 		if strings.TrimSpace(line) != "" {
 			lines++
 		}
@@ -637,6 +682,7 @@ func executeContext(ctx context.Context, u updater.Updater, broker *Broker, sink
 	start := time.Now()
 	code := 0
 	cancelled := false
+	var failure *CommandFailure
 	var full strings.Builder
 	if sink != nil {
 		sink.Observe(Event{Kind: EventStart, Label: u.Label})
@@ -654,6 +700,7 @@ func executeContext(ctx context.Context, u updater.Updater, broker *Broker, sink
 		full.WriteString(out)
 		if code == 0 && result != 0 {
 			code = result
+			failure = &CommandFailure{Command: cmd, ExitCode: result, Output: out}
 		}
 		if wasCancelled {
 			cancelled = true
@@ -661,7 +708,7 @@ func executeContext(ctx context.Context, u updater.Updater, broker *Broker, sink
 			break
 		}
 	}
-	res := Result{Label: u.Label, ExitCode: code, Output: full.String(), Duration: time.Since(start), Succeeded: code == 0 && !cancelled, Description: u.Description, ErrorLines: u.ErrorLines, Cancelled: cancelled}
+	res := Result{Label: u.Label, ExitCode: code, Output: full.String(), Duration: time.Since(start), Succeeded: code == 0 && !cancelled, Description: u.Description, ErrorLines: u.ErrorLines, Cancelled: cancelled, Failure: failure}
 	if sink != nil {
 		sink.Observe(Event{Kind: EventDone, Label: u.Label, Result: &res})
 	}
@@ -870,6 +917,18 @@ func failColor(failed int) string {
 	return ui.Green
 }
 
+// maxCommandDetail bounds the command echoed in a failure header.
+const maxCommandDetail = 80
+
+// clipCommand collapses whitespace and bounds a command line for a report.
+func clipCommand(command string) string {
+	command = strings.Join(strings.Fields(command), " ")
+	if len([]rune(command)) <= maxCommandDetail {
+		return command
+	}
+	return string([]rune(command)[:maxCommandDetail-1]) + "…"
+}
+
 // PrintFailures writes the trailing error output of failed results.
 func PrintFailures(w io.Writer, results []Result, color bool) {
 	for _, result := range results {
@@ -880,9 +939,16 @@ func PrintFailures(w io.Writer, results []Result, color bool) {
 		if result.Cancelled {
 			icon, code, detail = "⊘", ui.Yellow, "cancelled"
 		}
+		if result.Failure != nil && !result.Cancelled {
+			detail += " · " + clipCommand(result.Failure.Command)
+		}
 		header := fmt.Sprintf("%s %s — %s", icon, result.Label, detail)
 		fmt.Fprintf(w, "\n%s\n", ui.Paint(color, code, header))
-		lines := strings.Split(strings.TrimRight(result.Output, "\n"), "\n")
+		output := result.Output
+		if result.Failure != nil && result.Failure.Output != "" {
+			output = result.Failure.Output
+		}
+		lines := strings.Split(strings.TrimRight(output, "\n"), "\n")
 		n := result.ErrorLines
 		if n > len(lines) {
 			n = len(lines)

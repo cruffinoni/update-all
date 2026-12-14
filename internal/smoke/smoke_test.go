@@ -501,6 +501,29 @@ func TestBrewAskModeDisabled(t *testing.T) {
 	requireNotContains(t, text, "asked for confirmation")
 }
 
+func TestLogFileCapturesFullOutput(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "run.log")
+	tools := versionTools()
+	tools["brew"] = brewScript
+	res := runCLI(t, runConfig{
+		args:  []string{"--only", "BREW", "--plain", "--log-file", logPath},
+		tools: tools,
+	})
+	requireExit(t, res, 0)
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	requireContains(t, string(data), "[BREW] $ brew update", "[BREW] ==> Upgrading 2 formulae", "[BREW] === done exit=0")
+	info, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("log mode = %o, want 600", perm)
+	}
+}
+
 func TestBrewRoutineRunNeverPrompts(t *testing.T) {
 	tools := versionTools()
 	tools["brew"] = brewScript
@@ -778,11 +801,12 @@ func TestSudoFailure(t *testing.T) {
 }
 
 func TestSudoPasswordRedaction(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "run.log")
 	tools := versionTools()
 	tools["sudo"] = sudoScript
 	tools["tailscale"] = tailscaleScript
 	res := runCLI(t, runConfig{
-		args:    []string{"--only", "TAILSCALE", "--plain"},
+		args:    []string{"--only", "TAILSCALE", "--plain", "--log-file", logPath},
 		tools:   tools,
 		env:     map[string]string{"SMOKE_SUDO_ECHO": "1"},
 		markers: []string{"sudo password:"},
@@ -793,6 +817,12 @@ func TestSudoPasswordRedaction(t *testing.T) {
 	text := plain(res.output)
 	requireContains(t, text, "got:********")
 	requireNotContains(t, text, "secret")
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	requireContains(t, string(data), "got:********")
+	requireNotContains(t, string(data), "secret")
 }
 
 func TestSudoReprompt(t *testing.T) {
