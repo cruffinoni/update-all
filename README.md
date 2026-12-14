@@ -90,6 +90,21 @@ upgrading. Because `update-all` runs unattended, the `BREW` updater sets
 automatically as a fallback, whether the tool terminates the prompt line or
 not.
 
+On macOS, a cask upgrade can require sudo on its own: Homebrew removes the old
+cask files with `sudo`, for example when upgrading Miniconda. The brew upgrade
+commands therefore run in a dedicated session without a controlling terminal,
+and update-all provides itself as Homebrew's `SUDO_ASKPASS` helper. Nothing is
+asked up front; when sudo requests a password, update-all pauses the dashboard,
+prompts without echo for each request sudo makes, and the upgrade continues.
+The request is only answered when the connecting process is this very binary
+and belongs to the setuid-root `sudo` of the running brew session, so a task
+script cannot receive the password by replacing the helper. When the command
+sudo is about to run can be read, the prompt shows it so you can see exactly
+what the password authorizes. Passwords are redacted from the dashboard and
+reports. If no terminal is available, the run fails with Homebrew's own error
+and a hint to run the failing `brew` command directly in a terminal; never run
+`brew` itself with `sudo`.
+
 Hermes updates and dependency repairs run as the installation owner. The updater does not use `sudo` for Hermes commands, avoiding root-owned files that can prevent the unprivileged gateway from starting. Elevated privileges are reserved for system-level updater operations.
 
 With `--os`, macOS runs `sudo softwareupdate -l` and `sudo softwareupdate -ia --verbose`. Linux runs `sudo apt full-upgrade -y` and `sudo apt autoremove -y`.

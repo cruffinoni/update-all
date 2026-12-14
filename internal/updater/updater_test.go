@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -126,6 +127,33 @@ func TestBrewDisablesInteractiveAsk(t *testing.T) {
 		for _, command := range item.Commands {
 			if strings.Contains(command, "HOMEBREW_NO_ASK") {
 				t.Fatalf("HOMEBREW_NO_ASK belongs in Env, not the command line: %q", command)
+			}
+		}
+		return
+	}
+	t.Fatal("BREW updater not found")
+}
+
+func TestBrewSudoAskpassFollowsPlatform(t *testing.T) {
+	for _, item := range All() {
+		if item.Label != "BREW" {
+			continue
+		}
+		if runtime.GOOS != "darwin" {
+			if item.SudoAskpass != nil {
+				t.Fatal("non-macOS Homebrew upgrades must keep the default execution mode")
+			}
+			return
+		}
+		if item.SudoAskpass == nil {
+			t.Fatal("macOS Homebrew upgrades must route sudo through the askpass helper")
+		}
+		for _, command := range item.Commands {
+			if !strings.HasPrefix(command, "brew upgrade") {
+				continue
+			}
+			if !item.SudoAskpass(command) {
+				t.Fatalf("upgrade command %q does not use the askpass mode", command)
 			}
 		}
 		return

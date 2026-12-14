@@ -7,13 +7,24 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
+	"github.com/cruffinoni/update-all/internal/askpass"
 	"github.com/cruffinoni/update-all/internal/updater"
 	"golang.org/x/sync/errgroup"
 )
+
+// TestMain lets the test binary act as sudo's askpass helper when the runner
+// executes it through the session's helper link.
+func TestMain(m *testing.M) {
+	if askpass.IsHelper(os.Args[0]) {
+		os.Exit(askpass.HelperMain(os.Args[0], os.Stdout, os.Stderr))
+	}
+	os.Exit(m.Run())
+}
 
 func TestExecuteCapturesCommandOutputAndExitCode(t *testing.T) {
 	u := updater.Updater{Label: "TEST", Description: "fixture", Commands: []string{"printf 'hello\\n'"}, Check: func(context.Context) error { return nil }, ErrorLines: 3}
@@ -67,7 +78,7 @@ func TestExecuteAppliesUpdaterEnv(t *testing.T) {
 }
 
 func TestExecuteSendsCachedSudoPassword(t *testing.T) {
-	broker := &Broker{prompt: func(string) (string, error) { return "s3cret", nil }}
+	broker := &Broker{prompt: func(context.Context, string) (string, error) { return "s3cret", nil }}
 	u := updater.Updater{
 		Label:     "SUDO",
 		NeedsSudo: true,
@@ -88,25 +99,25 @@ func TestExecuteSendsCachedSudoPassword(t *testing.T) {
 
 func TestBrokerCachesAndReprompts(t *testing.T) {
 	var reasons []string
-	broker := &Broker{prompt: func(reason string) (string, error) {
+	broker := &Broker{prompt: func(_ context.Context, reason string) (string, error) {
 		reasons = append(reasons, reason)
 		if len(reasons) == 1 {
 			return "first", nil
 		}
 		return "second", nil
 	}}
-	first, err := broker.get("initial", false)
+	first, err := broker.get(t.Context(), "initial", false)
 	if err != nil || first != "first" {
 		t.Fatalf("first get = %q, %v", first, err)
 	}
-	cached, err := broker.get("ignored", false)
+	cached, err := broker.get(t.Context(), "ignored", false)
 	if err != nil || cached != "first" {
 		t.Fatalf("cached get = %q, %v", cached, err)
 	}
 	if len(reasons) != 1 {
 		t.Fatalf("prompted %d times, want 1", len(reasons))
 	}
-	replaced, err := broker.get("rejected", true)
+	replaced, err := broker.get(t.Context(), "rejected", true)
 	if err != nil || replaced != "second" {
 		t.Fatalf("reprompt get = %q, %v", replaced, err)
 	}
@@ -198,7 +209,7 @@ func TestVerifySudoWithFakeSudo(t *testing.T) {
 			}
 			t.Setenv("HOME", home)
 			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			err := VerifySudo(&Broker{prompt: func(string) (string, error) { return "secret", nil }}, func(string) {})
+			err := VerifySudo(&Broker{prompt: func(context.Context, string) (string, error) { return "secret", nil }}, func(string) {})
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("VerifySudo() = %v", err)
@@ -329,5 +340,211 @@ func TestNoteDedupesRepeatedBrewCounts(t *testing.T) {
 	result := Result{Label: "BREW", Output: strings.Repeat("Upgrading 2 formulae\n", 5)}
 	if got := result.Note(); got != "2 formulae" {
 		t.Fatalf("Note() = %q, want %q", got, "2 formulae")
+	}
+}
+
+// acceptPeer stands in for the privileged-sudo check so the askpass protocol
+// can be exercised without running sudo.
+func acceptPeer(askpass.Peer, int) error { return nil }
+
+// allowAskpass relaxes helper verification for the duration of one test.
+func allowAskpass(t *testing.T) {
+	t.Helper()
+	previous := verifyAskpass
+	verifyAskpass = acceptPeer
+	t.Cleanup(func() { verifyAskpass = previous })
+}
+
+func askpassUpdater(commands ...string) updater.Updater {
+	return updater.Updater{
+		Label:       "BREW",
+		Commands:    commands,
+		Check:       func(context.Context) error { return nil },
+		SudoAskpass: func(string) bool { return true },
+	}
+}
+
+func TestAskpassDeliversPasswordAndRedacts(t *testing.T) {
+	t.Setenv("SUDO_ASKPASS", "")
+	allowAskpass(t)
+	var prompts atomic.Int32
+	broker := &Broker{prompt: func(context.Context, string) (string, error) {
+		prompts.Add(1)
+		return "s3cret", nil
+	}}
+	u := askpassUpdater(`pw="$("$SUDO_ASKPASS" 'Password:')"; printf 'got:%s\n' "$pw"`)
+
+	got := Execute(u, broker, func(string) {})
+	if !got.Succeeded {
+		t.Fatalf("askpass command failed: %+v", got)
+	}
+	if prompts.Load() != 1 {
+		t.Fatalf("prompt called %d times, want 1", prompts.Load())
+	}
+	if !strings.Contains(got.Output, "got:********") {
+		t.Fatalf("password was not delivered or redacted: %q", got.Output)
+	}
+	if strings.Contains(got.Output, "s3cret") {
+		t.Fatalf("password leaked into output: %q", got.Output)
+	}
+}
+
+func TestAskpassPromptsForEachRequest(t *testing.T) {
+	t.Setenv("SUDO_ASKPASS", "")
+	allowAskpass(t)
+	passwords := []string{"first-secret", "second-secret"}
+	var prompts atomic.Int32
+	broker := &Broker{prompt: func(context.Context, string) (string, error) {
+		index := int(prompts.Add(1)) - 1
+		return passwords[index], nil
+	}}
+	u := askpassUpdater(`a="$("$SUDO_ASKPASS")"; b="$("$SUDO_ASKPASS")"; printf 'a=%s b=%s\n' "$a" "$b"`)
+
+	got := Execute(u, broker, func(string) {})
+	if !got.Succeeded {
+		t.Fatalf("askpass command failed: %+v", got)
+	}
+	if prompts.Load() != 2 {
+		t.Fatalf("prompt called %d times, want 2", prompts.Load())
+	}
+	for _, secret := range passwords {
+		if strings.Contains(got.Output, secret) {
+			t.Fatalf("password %q leaked into output: %q", secret, got.Output)
+		}
+	}
+	if !strings.Contains(got.Output, "a=******** b=********") {
+		t.Fatalf("passwords were not delivered or redacted: %q", got.Output)
+	}
+}
+
+func TestAskpassTextDoesNotPrompt(t *testing.T) {
+	t.Setenv("SUDO_ASKPASS", "")
+	var prompts atomic.Int32
+	broker := &Broker{prompt: func(context.Context, string) (string, error) {
+		prompts.Add(1)
+		return "s3cret", nil
+	}}
+	u := askpassUpdater(`printf 'Password: '`)
+
+	got := Execute(u, broker, func(string) {})
+	if !got.Succeeded {
+		t.Fatalf("command failed: %+v", got)
+	}
+	if prompts.Load() != 0 {
+		t.Fatalf("printed Password text triggered %d prompts", prompts.Load())
+	}
+}
+
+func TestAskpassRejectsUnprivilegedCaller(t *testing.T) {
+	t.Setenv("SUDO_ASKPASS", "")
+	var prompts atomic.Int32
+	broker := &Broker{prompt: func(context.Context, string) (string, error) {
+		prompts.Add(1)
+		return "s3cret", nil
+	}}
+	u := askpassUpdater(`if "$SUDO_ASKPASS" 'Password:' >/dev/null 2>&1; then printf 'granted\n'; else printf 'denied\n'; fi`)
+
+	got := Execute(u, broker, func(string) {})
+	if !strings.Contains(got.Output, "denied") || strings.Contains(got.Output, "granted") {
+		t.Fatalf("unprivileged caller was served: %q", got.Output)
+	}
+	if prompts.Load() != 0 {
+		t.Fatalf("unprivileged caller triggered %d prompts", prompts.Load())
+	}
+}
+
+func TestAskpassFailureExplainsFallback(t *testing.T) {
+	t.Setenv("SUDO_ASKPASS", "")
+	u := askpassUpdater(`echo "sudo: a password is required" >&2; exit 1`)
+
+	got := Execute(u, &Broker{}, func(string) {})
+	if got.Succeeded {
+		t.Fatalf("command unexpectedly succeeded: %+v", got)
+	}
+	if !strings.Contains(got.Output, "Run the failing brew command directly in your terminal") {
+		t.Fatalf("missing recovery hint: %q", got.Output)
+	}
+}
+
+func TestAskpassSuccessHasNoHint(t *testing.T) {
+	t.Setenv("SUDO_ASKPASS", "")
+	u := askpassUpdater(`echo upgraded`)
+
+	got := Execute(u, &Broker{}, func(string) {})
+	if !got.Succeeded {
+		t.Fatalf("command failed: %+v", got)
+	}
+	if strings.Contains(got.Output, "hint:") {
+		t.Fatalf("successful run carries a recovery hint: %q", got.Output)
+	}
+}
+
+func TestAskpassRespectsUserHelper(t *testing.T) {
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "askpass")
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nprintf 'from-user-helper\\n'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SUDO_ASKPASS", helper)
+
+	var prompts atomic.Int32
+	broker := &Broker{prompt: func(context.Context, string) (string, error) {
+		prompts.Add(1)
+		return "unused", nil
+	}}
+	u := askpassUpdater(`"$SUDO_ASKPASS" >/dev/null; printf 'helper-ran\n'`)
+
+	got := Execute(u, broker, func(string) {})
+	if !got.Succeeded || prompts.Load() != 0 {
+		t.Fatalf("user askpass helper was not used: %+v prompts=%d", got, prompts.Load())
+	}
+	if !strings.Contains(got.Output, "helper-ran") {
+		t.Fatalf("command did not run with the user helper: %q", got.Output)
+	}
+}
+
+func TestAskpassPromptStopsWithCommand(t *testing.T) {
+	t.Setenv("SUDO_ASKPASS", "")
+	allowAskpass(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	prompted := make(chan struct{})
+	broker := &Broker{prompt: func(promptCtx context.Context, _ string) (string, error) {
+		close(prompted)
+		<-promptCtx.Done()
+		return "", promptCtx.Err()
+	}}
+	u := askpassUpdater(`"$SUDO_ASKPASS" 'Password:'; exit 0`)
+
+	var result Result
+	var run errgroup.Group
+	run.Go(func() error {
+		result = ExecuteContext(ctx, u, broker, nil)
+		return nil
+	})
+	started, stopStart := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopStart()
+	select {
+	case <-prompted:
+	case <-started.Done():
+		t.Fatal("askpass prompt never started")
+	}
+	cancel()
+
+	finished := make(chan struct{})
+	var wait errgroup.Group
+	wait.Go(func() error {
+		_ = run.Wait()
+		close(finished)
+		return nil
+	})
+	stalled, stopWait := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stopWait()
+	select {
+	case <-finished:
+	case <-stalled.Done():
+		t.Fatal("cancelling the run did not stop the askpass prompt")
+	}
+	if !result.Cancelled {
+		t.Fatalf("result = %+v, want cancelled", result)
 	}
 }

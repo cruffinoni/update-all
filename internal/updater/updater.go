@@ -46,8 +46,12 @@ type Updater struct {
 	Sequential bool
 	RequiresOS bool
 	NeedsSudo  bool
-	ErrorLines int
-	AutoAnswer bool
+	// SudoAskpass reports whether a command may invoke sudo itself. Such
+	// commands run in a dedicated session without a controlling terminal where
+	// sudo reads the password from update-all's askpass helper instead.
+	SudoAskpass func(cmdline string) bool
+	ErrorLines  int
+	AutoAnswer  bool
 }
 
 var commandSpecs = map[string]Spec{
@@ -161,6 +165,18 @@ func brewCommands() []string {
 	return append(commands, "brew autoremove", "brew cleanup --prune=all", "brew doctor || true")
 }
 
+// brewSudoAskpass reports whether a Homebrew command can ask for a password on
+// its own. Only macOS cask upgrades remove files through sudo; Linux upgrades
+// keep the default execution mode so their behavior is unchanged.
+func brewSudoAskpass() func(string) bool {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	return func(cmdline string) bool {
+		return strings.HasPrefix(cmdline, "brew upgrade")
+	}
+}
+
 // yarnV1Present reports whether the installed Yarn is version 1, or why that
 // cannot be determined.
 func yarnV1Present(ctx context.Context) error {
@@ -195,7 +211,7 @@ func yarnV1Present(ctx context.Context) error {
 // All returns the updater catalog in execution order.
 func All() []Updater {
 	return []Updater{
-		{Label: "BREW", Description: "Homebrew formulae & casks", Check: commandSpecs["brew"].Check, Sequential: true, Commands: brewCommands(), Env: []string{"HOMEBREW_NO_ASK=1"}, ErrorLines: 30, AutoAnswer: true},
+		{Label: "BREW", Description: "Homebrew formulae & casks", Check: commandSpecs["brew"].Check, Sequential: true, Commands: brewCommands(), Env: []string{"HOMEBREW_NO_ASK=1"}, ErrorLines: 30, AutoAnswer: true, SudoAskpass: brewSudoAskpass()},
 		{Label: "APT", Description: "APT system packages", Check: commandSpecs["apt"].Check, Sequential: true, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo apt update", "sudo apt full-upgrade -y", "sudo apt autoremove -y", "sudo apt clean"}, ErrorLines: 20},
 		{Label: "SNAP", Description: "Snap packages", Check: commandSpecs["snap"].Check, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo snap refresh"}, ErrorLines: 15},
 		{Label: "FLATPAK", Description: "Flatpak packages", Check: commandSpecs["flatpak"].Check, Commands: []string{"flatpak update -y"}, ErrorLines: 15},

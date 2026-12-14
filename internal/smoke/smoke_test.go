@@ -38,6 +38,17 @@ case "$1" in
       slow) sleep 30 ;;
       silent) if [ ! -f "$HOME/.brew-silent" ]; then : > "$HOME/.brew-silent"; sleep 11; fi; echo "quiet done" ;;
       huge) i=0; while [ "$i" -lt 5000 ]; do echo "line $i"; i=$((i+1)); done; sleep 0.5 ;;
+      sudo)
+        if [ "${2:-}" = "--cask" ]; then
+          echo "==> Removing files:"
+          if pw="$("$SUDO_ASKPASS" 'Password:')"; then
+            echo "askpass:$pw"
+          else
+            echo "sudo: a password is required" >&2
+            exit 1
+          fi
+        fi
+        ;;
       *) sleep 0.2; echo "foo 1.0 -> 1.1" ;;
     esac
     ;;
@@ -149,7 +160,9 @@ func repoRoot(t *testing.T) string {
 func buildCLI(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "update-all")
-	cmd := exec.Command("go", "build", "-o", bin, "github.com/cruffinoni/update-all/cmd/update-all")
+	// askpassstub relaxes the privileged-sudo check: the suite cannot run a
+	// setuid-root sudo, so fake tools answer through the same helper protocol.
+	cmd := exec.Command("go", "build", "-tags", "askpassstub", "-o", bin, "github.com/cruffinoni/update-all/cmd/update-all")
 	cmd.Dir = repoRoot(t)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build CLI: %v\n%s", err, out)
@@ -187,6 +200,7 @@ func baseEnv(fakeBinPath, home string) map[string]string {
 		"HOME":                      home,
 		"TERM":                      "xterm-256color",
 		"UPDATE_ALL_NO_SELF_UPDATE": "1",
+		"UPDATE_ALL_ASKPASS_STUB":   "1",
 		"GOTELEMETRY":               "off",
 		"LANG":                      "C.UTF-8",
 		"TMPDIR":                    os.TempDir(),
@@ -271,6 +285,7 @@ type runConfig struct {
 	cols        uint16
 	zeroSize    bool
 	nonTTY      bool
+	detach      bool
 }
 
 type runResult struct {
@@ -316,6 +331,9 @@ func runCLI(t *testing.T, cfg runConfig) runResult {
 		defer cancel()
 		cmd := exec.CommandContext(ctx, bin, cfg.args...)
 		cmd.Dir = repoRoot(t)
+		if cfg.detach {
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		}
 		cmd.Env = envList
 		var out bytes.Buffer
 		cmd.Stdout = &out
@@ -480,6 +498,96 @@ func TestBrewAskModeDisabled(t *testing.T) {
 	text := plain(res.output)
 	requireContains(t, text, "==> Upgrading 2 formulae", "succeeded")
 	requireNotContains(t, text, "asked for confirmation")
+}
+
+func TestBrewRoutineRunNeverPrompts(t *testing.T) {
+	tools := versionTools()
+	tools["brew"] = brewScript
+	res := runCLI(t, runConfig{args: []string{"--only", "BREW"}, tools: tools, timeout: 15 * time.Second})
+	requireExit(t, res, 0)
+	requireNotContains(t, plain(res.output), "sudo password:")
+}
+
+func TestBrewSudoPrompt(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Homebrew cask removals use sudo on macOS only")
+	}
+	tools := versionTools()
+	tools["brew"] = brewScript
+	res := runCLI(t, runConfig{
+		args:    []string{"--only", "BREW"},
+		tools:   tools,
+		env:     map[string]string{"SMOKE_BREW_MODE": "sudo"},
+		markers: []string{"sudo password:"},
+		input:   "secret\n",
+		timeout: 20 * time.Second,
+	})
+	requireExit(t, res, 0)
+	text := plain(res.output)
+	requireContains(t, text, "askpass:********", "succeeded")
+	requireNotContains(t, text, "secret")
+	requireContains(t, res.output, "\x1b[?25h")
+}
+
+func TestBrewSudoPromptPlain(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Homebrew cask removals use sudo on macOS only")
+	}
+	tools := versionTools()
+	tools["brew"] = brewScript
+	res := runCLI(t, runConfig{
+		args:    []string{"--only", "BREW", "--plain"},
+		tools:   tools,
+		env:     map[string]string{"SMOKE_BREW_MODE": "sudo"},
+		markers: []string{"sudo password:"},
+		input:   "secret\n",
+		timeout: 20 * time.Second,
+	})
+	requireExit(t, res, 0)
+	text := plain(res.output)
+	requireContains(t, text, "askpass:********", "succeeded")
+	requireNotContains(t, text, "secret")
+}
+
+func TestBrewSudoWithoutTerminal(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Homebrew cask removals use sudo on macOS only")
+	}
+	tools := versionTools()
+	tools["brew"] = brewScript
+	res := runCLI(t, runConfig{
+		args:    []string{"--only", "BREW"},
+		tools:   tools,
+		env:     map[string]string{"SMOKE_BREW_MODE": "sudo"},
+		nonTTY:  true,
+		detach:  true,
+		timeout: 20 * time.Second,
+	})
+	requireExit(t, res, 1)
+	text := plain(res.output)
+	requireContains(t, text, "sudo: a password is required", "Run the failing brew command directly in your terminal")
+	requireNotContains(t, text, "askpass:********")
+}
+
+func TestCancelDuringBrewSudoPrompt(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Homebrew cask removals use sudo on macOS only")
+	}
+	tools := versionTools()
+	tools["brew"] = brewScript
+	res := runCLI(t, runConfig{
+		args:    []string{"--only", "BREW"},
+		tools:   tools,
+		env:     map[string]string{"SMOKE_BREW_MODE": "sudo"},
+		markers: []string{"sudo password:"},
+		signal:  os.Interrupt,
+		timeout: 20 * time.Second,
+	})
+	requireExit(t, res, 130)
+	text := plain(res.output)
+	requireContains(t, text, "Run cancelled.")
+	requireNotContains(t, text, "hint:")
+	requireContains(t, res.output, "\x1b[?25h")
 }
 
 func TestNonTTYFallback(t *testing.T) {

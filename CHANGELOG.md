@@ -31,6 +31,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 - Availability checks now return a reason (not installed, timed out, or failed) instead of a boolean, so timeouts and probe failures are reported instead of silently skipping tools.
+- Homebrew cask upgrades no longer hang on a hidden `Password:` prompt. On macOS, `brew upgrade` and `brew upgrade --cask --greedy` run in a session without a controlling terminal and use update-all as Homebrew's `SUDO_ASKPASS` helper: the password is requested only when sudo asks, typed without echo, and delivered only to this binary when run by the setuid-root sudo of the active brew session. When readable, the prompt shows the command sudo is about to run. Passwords are redacted from the dashboard and reports. Without a terminal, the run fails with Homebrew's error and a hint to run the failing `brew` command directly.
 - Homebrew 6 enables ask mode by default and blocks on `Do you want to proceed with the upgrade? [y/n]`; the `BREW` updater now runs brew with `HOMEBREW_NO_ASK=1`. The prompt auto-answer also inspects completed output lines, so a prompt printed with a trailing newline can no longer stall a run.
 
 ## [3.0.3] - 2026-12-12
