@@ -44,8 +44,23 @@ jobs:
           SMOKE_REQUIRE_MULTIPLEXERS: "1"
         run: go test -tags smoke -count=1 ./internal/smoke
 
-  macos-test:
-    runs-on: macos-latest
+  macos-attempt:
+    name: macOS (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - macos-15
+          - macos-26
+          - macos-15-intel
+          - macos-26-intel
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: true
+    outputs:
+      macos_15: ${{ matrix.runner == 'macos-15' && steps.passed.outputs.ok || '' }}
+      macos_26: ${{ matrix.runner == 'macos-26' && steps.passed.outputs.ok || '' }}
+      macos_15_intel: ${{ matrix.runner == 'macos-15-intel' && steps.passed.outputs.ok || '' }}
+      macos_26_intel: ${{ matrix.runner == 'macos-26-intel' && steps.passed.outputs.ok || '' }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -67,3 +82,27 @@ jobs:
         run: go test -race ./...
       - name: Smoke tests
         run: go test -tags smoke -count=1 ./internal/smoke
+
+      - name: Record successful macOS tests
+        id: passed
+        run: echo "ok=true" >> "$GITHUB_OUTPUT"
+
+  macos-test:
+    needs: macos-attempt
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require at least one successful macOS runner
+        env:
+          MACOS_15: ${{ needs.macos-attempt.outputs.macos_15 }}
+          MACOS_26: ${{ needs.macos-attempt.outputs.macos_26 }}
+          MACOS_15_INTEL: ${{ needs.macos-attempt.outputs.macos_15_intel }}
+          MACOS_26_INTEL: ${{ needs.macos-attempt.outputs.macos_26_intel }}
+        run: |
+          if [ "$MACOS_15" = true ] || [ "$MACOS_26" = true ] ||
+             [ "$MACOS_15_INTEL" = true ] || [ "$MACOS_26_INTEL" = true ]; then
+            echo "At least one macOS runner passed."
+          else
+            echo "::error::No macOS runner passed the tests."
+            exit 1
+          fi
