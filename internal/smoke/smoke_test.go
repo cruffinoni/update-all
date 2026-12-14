@@ -42,6 +42,7 @@ case "$1" in
         if [ "${2:-}" = "--cask" ]; then
           echo "==> Removing files:"
           if pw="$("$SUDO_ASKPASS" 'Password:')"; then
+            printf '%s' "$pw" > "${SMOKE_BREW_SUDO_FILE:-/dev/null}"
             echo "askpass:$pw"
           else
             echo "sudo: a password is required" >&2
@@ -512,19 +513,33 @@ func TestBrewSudoPrompt(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("Homebrew cask removals use sudo on macOS only")
 	}
+	passwordFile := filepath.Join(t.TempDir(), "askpass")
 	tools := versionTools()
 	tools["brew"] = brewScript
 	res := runCLI(t, runConfig{
-		args:    []string{"--only", "BREW"},
-		tools:   tools,
-		env:     map[string]string{"SMOKE_BREW_MODE": "sudo"},
+		args:  []string{"--only", "BREW"},
+		tools: tools,
+		env: map[string]string{
+			"SMOKE_BREW_MODE":      "sudo",
+			"SMOKE_BREW_SUDO_FILE": passwordFile,
+		},
 		markers: []string{"sudo password:"},
 		input:   "secret\n",
 		timeout: 20 * time.Second,
 	})
 	requireExit(t, res, 0)
+	// The dashboard only paints the live tail while a job runs, so a fast
+	// command can finish before the echoed line is ever rendered. Verify the
+	// delivered password through the side channel instead.
+	delivered, err := os.ReadFile(passwordFile)
+	if err != nil {
+		t.Fatalf("askpass password was not delivered: %v", err)
+	}
+	if got := string(delivered); got != "secret" {
+		t.Fatalf("delivered password = %q, want secret", got)
+	}
 	text := plain(res.output)
-	requireContains(t, text, "askpass:********", "succeeded")
+	requireContains(t, text, "succeeded")
 	requireNotContains(t, text, "secret")
 	requireContains(t, res.output, "\x1b[?25h")
 }
