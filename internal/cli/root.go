@@ -224,6 +224,14 @@ func run(ctx context.Context, options config.Options, version string) error {
 		fmt.Println()
 		fmt.Println()
 	}
+	if options.LogFile != "" {
+		logSink, logErr := runner.NewLogSink(options.LogFile, sink)
+		if logErr != nil {
+			return logErr
+		}
+		defer logSink.Close()
+		sink = logSink
+	}
 	broker := runner.NewBroker(func(reason string) (string, error) {
 		if dash != nil {
 			dash.Pause()
@@ -351,6 +359,7 @@ func NewRoot(version string) *cobra.Command {
 	root.Flags().String("skip", "", "Skip these comma-separated updater labels")
 	root.Flags().Bool("plain", false, "Disable the inline progress dashboard")
 	root.Flags().String("color", "auto", "Colorize output: auto, always, or never")
+	root.Flags().String("log-file", "", "Write every tool's complete output to this file")
 	root.Flags().BoolVar(&uninstallAgent, "uninstall-agent", false, "Remove a previously installed scheduler")
 	v = config.NewViper(root)
 	root.AddCommand(newUpdateCommand(version))
