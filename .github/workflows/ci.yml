@@ -44,117 +44,26 @@ jobs:
           SMOKE_REQUIRE_MULTIPLEXERS: "1"
         run: go test -tags smoke -count=1 ./internal/smoke
 
-  macos-plan:
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-    outputs:
-      race: ${{ steps.plan.outputs.race }}
-    steps:
-      - id: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CAN_DISPATCH: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && github.actor != 'dependabot[bot]' }}
-        run: |
-          set -euo pipefail
-          if [[ "$CAN_DISPATCH" != true ]]; then
-            echo "race=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Newly added dispatch workflows may not be registered until merged.
-          if gh api "repos/$GITHUB_REPOSITORY/actions/workflows/macos-attempt.yml" >/dev/null; then
-            echo "race=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::macOS dispatch workflow unavailable; testing on one runner."
-            echo "race=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  macos-single:
-    needs: macos-plan
-    if: needs.macos-plan.outputs.race == 'false'
-    uses: ./.github/workflows/macos-attempt.yml
-    permissions:
-      contents: read
-    with:
-      runner: macos-15-intel
-      sha: ${{ github.sha }}
-
-  macos-race:
-    needs: macos-plan
-    if: needs.macos-plan.outputs.race == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    permissions:
-      actions: write
-    steps:
-      - name: Race macOS runners and cancel the remaining attempts
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DISPATCH_REF: ${{ github.head_ref || github.ref_name }}
-          TEST_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/actions"
-          declare -A pending=()
-
-          cleanup() {
-            for id in "${!pending[@]}"; do
-              gh api -X POST "$api/runs/$id/cancel" >/dev/null ||
-                echo "::warning::Could not cancel macOS attempt $id (it may have finished)."
-            done
-          }
-          trap cleanup EXIT
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
-
-          deadline=$((SECONDS + 20 * 60))
-          for runner in macos-15 macos-26 macos-15-intel macos-26-intel; do
-            if response=$(gh api -X POST "$api/workflows/macos-attempt.yml/dispatches" \
-              -H 'X-GitHub-Api-Version: 2026-03-10' \
-              -f ref="$DISPATCH_REF" -f "inputs[runner]=$runner" -f "inputs[sha]=$TEST_SHA") &&
-              id=$(jq -er '.workflow_run_id | numbers' <<< "$response"); then
-              pending[$id]=$runner
-              echo "Dispatched $runner: https://github.com/$GITHUB_REPOSITORY/actions/runs/$id"
-            else
-              echo "::warning::Could not dispatch $runner"
-            fi
-          done
-
-          while (( SECONDS < deadline && ${#pending[@]} > 0 )); do
-            for id in "${!pending[@]}"; do
-              if ! result=$(gh api "$api/runs/$id"); then
-                continue
-              fi
-              if [[ $(jq -r '.status' <<< "$result") != completed ]]; then
-                continue
-              fi
-              runner=${pending[$id]}
-              unset 'pending[$id]'
-              if [[ $(jq -r '.conclusion' <<< "$result") == success ]]; then
-                echo "macOS tests passed on $runner."
-                exit 0
-              fi
-              echo "$runner concluded $(jq -r '.conclusion' <<< "$result")"
-            done
-            sleep 10
-          done
-
-          echo "::error::No macOS runner passed within 20 minutes."
-          exit 1
-
   macos-test:
-    needs: [macos-plan, macos-race, macos-single]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     steps:
-      - name: Require one successful macOS test
-        env:
-          RACE: ${{ needs.macos-race.result }}
-          SINGLE: ${{ needs.macos-single.result }}
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27.2"
+          cache: true
+      - name: Check formatting
         run: |
-          if [[ "$RACE" == success || "$SINGLE" == success ]]; then
-            echo "macOS tests passed."
-          else
-            echo "::error::No macOS runner passed."
+          unformatted="$(gofmt -l cmd internal)"
+          if [ -n "$unformatted" ]; then
+            printf 'Unformatted files:\n%s\n' "$unformatted"
             exit 1
           fi
+      - name: Vet
+        run: go vet ./...
+      - name: Build
+        run: go build ./...
+      - name: Test with the race detector
+        run: go test -race ./...
+      - name: Smoke tests
+        run: go test -tags smoke -count=1 ./internal/smoke
