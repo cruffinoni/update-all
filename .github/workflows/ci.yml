@@ -45,7 +45,7 @@ jobs:
         run: go test -tags smoke -count=1 ./internal/smoke
 
   macos-test:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
