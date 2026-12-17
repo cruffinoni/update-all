@@ -291,9 +291,11 @@ func ReadPassword(ctx context.Context, prompt string) (string, error) {
 	return terminal.ReadLine(ctx, prompt, true)
 }
 
+const sudoPromptEnv = "SUDO_PROMPT=Password: "
+
 var (
 	ansiRE       = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
-	sudoPromptRE = regexp.MustCompile(`(?i)(password:|\[sudo: authenticate\] password:)\s*$`)
+	sudoPromptRE = regexp.MustCompile(`(?i)(?:\[sudo[^\]]*\][^:\r\n]*|password(?:\s+(?:for|of)\s+[^:\r\n]+)?)\s*[:：]\s*$`)
 	rejectedRE   = regexp.MustCompile(`(?i)sorry, try again\.|authentication fail(?:ure|ed)`)
 	askTokenRE   = regexp.MustCompile(`(?i)(\[y/n\]|\[yes/no\]|\(y/n\)|\(yes/no\))`)
 	questionRE   = regexp.MustCompile(`\?[\s:>]*$`)
@@ -507,6 +509,9 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, run comm
 		command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
 	overrides := append([]string(nil), u.Env...)
+	if interactive {
+		overrides = append(overrides, sudoPromptEnv)
+	}
 	var session *askpass.Session
 	// Route sudo through this binary whenever update-all can prompt. Only fall
 	// back to a user-configured askpass program in a headless run, where that

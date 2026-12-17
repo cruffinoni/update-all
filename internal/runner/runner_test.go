@@ -79,22 +79,49 @@ func TestExecuteAppliesUpdaterEnv(t *testing.T) {
 }
 
 func TestExecuteSendsCachedSudoPassword(t *testing.T) {
-	broker := &Broker{prompt: func(context.Context, string) (string, error) { return "s3cret", nil }}
+	for _, tc := range []struct {
+		name   string
+		prompt string
+	}{
+		{"password", "Password: "},
+		{"linux-default", "[sudo] password for alice: "},
+		{"sudo-rs", "[sudo: authenticate] Password: "},
+		{"macos-bsd", "Password: "},
+		{"domain-user", `[sudo] password for CORP\alice: `},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			broker := &Broker{prompt: func(context.Context, string) (string, error) { return "s3cret", nil }}
+			u := updater.Updater{
+				Label:     "SUDO",
+				NeedsSudo: true,
+				Commands:  []string{`printf '%s' "$SUDO_PROMPT_SOURCE"; IFS= read -r pw; printf '\nreceived:%s\n' "$pw"`},
+				Env:       []string{"SUDO_PROMPT_SOURCE=" + tc.prompt},
+				Check:     func(context.Context) error { return nil },
+			}
+			got := Execute(u, broker, func(string) {})
+			if !got.Succeeded {
+				t.Fatalf("command failed: %+v", got)
+			}
+			if !strings.Contains(got.Output, "received:********") {
+				t.Fatalf("password was not sent or redacted: %q", got.Output)
+			}
+			if strings.Contains(got.Output, "s3cret") {
+				t.Fatalf("password leaked into output: %q", got.Output)
+			}
+		})
+	}
+}
+
+func TestExecuteOverridesSudoPrompt(t *testing.T) {
 	u := updater.Updater{
 		Label:     "SUDO",
 		NeedsSudo: true,
-		Commands:  []string{`printf 'Password: '; IFS= read -r pw; printf '\nreceived:%s\n' "$pw"`},
+		Commands:  []string{`printf 'prompt=%s\n' "$SUDO_PROMPT"`},
 		Check:     func(context.Context) error { return nil },
 	}
-	got := Execute(u, broker, func(string) {})
-	if !got.Succeeded {
-		t.Fatalf("command failed: %+v", got)
-	}
-	if !strings.Contains(got.Output, "received:********") {
-		t.Fatalf("password was not sent or redacted: %q", got.Output)
-	}
-	if strings.Contains(got.Output, "s3cret") {
-		t.Fatalf("password leaked into output: %q", got.Output)
+	got := Execute(u, &Broker{}, func(string) {})
+	if !got.Succeeded || !strings.Contains(got.Output, "prompt=Password: ") {
+		t.Fatalf("SUDO_PROMPT was not normalized: %+v", got)
 	}
 }
 
@@ -137,8 +164,18 @@ func TestSudoPromptDetection(t *testing.T) {
 		want bool
 	}{
 		{"Password: ", "prompt", true},
+		{"[sudo] password for alice: ", "prompt", true},
+		{"[sudo] password for alice:", "prompt", true},
+		{"[sudo] password for CORP\\alice: ", "prompt", true},
+		{"[sudo] password for alice@example.com: ", "prompt", true},
 		{"[sudo: authenticate] Password: ", "prompt", true},
+		{"Password for alice: ", "prompt", true},
+		{"alice's password: ", "prompt", true},
+		{"[sudo] Mot de passe pour alice : ", "prompt", true},
+		{"Password：", "prompt", true},
 		{"installing packages\n", "prompt", false},
+		{"Changing password for alice.\n", "prompt", false},
+		{"Password: hunter2\n", "prompt", false},
 		{"Sorry, try again.", "rejected", true},
 		{"authentication failed", "rejected", true},
 		{"Proceed? [Y/n] ", "ask", true},

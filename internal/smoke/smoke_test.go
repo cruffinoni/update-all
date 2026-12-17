@@ -108,7 +108,7 @@ echo "v24.18.0"`
 	claudeVersionScript = `echo "2.1.337 (Claude Code)"`
 	codeVersionScript   = `echo "1.99.0"`
 
-	sudoScript = `printf 'Password: '
+	sudoScript = `printf '[sudo] password for tester: '
 IFS= read -r pw
 if [ "$pw" = "${SMOKE_SUDO_PASSWORD:-secret}" ]; then
   if [ "${SMOKE_SUDO_ECHO:-0}" = "1" ]; then echo "got:$pw"; fi
@@ -117,7 +117,7 @@ if [ "$pw" = "${SMOKE_SUDO_PASSWORD:-secret}" ]; then
 fi
 echo "Sorry, try again." >&2
 if [ "${SMOKE_SUDO_REPROMPT:-0}" = "1" ]; then
-  printf 'Password: '
+  printf '[sudo] password for tester: '
   IFS= read -r pw
   if [ "$pw" = "${SMOKE_SUDO_PASSWORD:-secret}" ]; then exit 0; fi
 fi
@@ -840,7 +840,7 @@ func TestSudoReprompt(t *testing.T) {
 	requireExit(t, res, 0)
 	text := plain(res.output)
 	requireContains(t, text, "sudo verified", "tailscale update")
-	if count := strings.Count(text, "Password:"); count < 2 {
+	if count := strings.Count(text, "password for tester:"); count < 2 {
 		t.Fatalf("expected a second sudo prompt, got %d:\n%s", count, text)
 	}
 }
