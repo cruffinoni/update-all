@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/cruffinoni/goreleasekit/semver"
 	"github.com/cruffinoni/goreleasekit/updater"
 	"github.com/cruffinoni/update-all/internal/terminal"
+	"github.com/cruffinoni/update-all/internal/ui"
 	"golang.org/x/term"
 )
 
@@ -33,15 +35,16 @@ const SkipEnv = "UPDATE_ALL_NO_SELF_UPDATE"
 
 // newUpdater is replaced by tests to point at a local release server and a
 // temporary executable.
-var newUpdater = func() (*updater.Updater, error) {
+var newUpdater = func(opts ...updater.Option) (*updater.Updater, error) {
 	repo, err := release.ParseRepository(Repo)
 	if err != nil {
 		return nil, err
 	}
-	return updater.New(repo, Binary,
+	base := []updater.Option{
 		updater.WithHTTPClient(&http.Client{Timeout: 30 * time.Second}),
-		updater.WithTimeout(2*time.Minute),
-	)
+		updater.WithTimeout(2 * time.Minute),
+	}
+	return updater.New(repo, Binary, append(base, opts...)...)
 }
 
 var (
@@ -132,10 +135,10 @@ func AskUpdate(ctx context.Context, current string) (bool, string) {
 	return false, latest
 }
 
-// Update downloads, verifies, and installs the latest release over the running
-// executable. It reports whether the executable was replaced.
-func Update(ctx context.Context, current string) (bool, error) {
-	u, err := newUpdater()
+func update(ctx context.Context, current string, out io.Writer, interactive bool) (bool, error) {
+	progress := newProgressRenderer(out, interactive)
+	defer progress.Close()
+	u, err := newUpdater(updater.WithProgress(progress.Update))
 	if err != nil {
 		return false, err
 	}
@@ -147,4 +150,11 @@ func Update(ctx context.Context, current string) (bool, error) {
 		return false, err
 	}
 	return result.Updated, nil
+}
+
+// Update downloads, verifies, and installs the latest release over the running
+// executable. It reports whether the executable was replaced and renders
+// line-oriented progress when plain is set.
+func Update(ctx context.Context, current string, plain bool) (bool, error) {
+	return update(ctx, current, os.Stderr, !plain && ui.Interactive(os.Stderr))
 }
