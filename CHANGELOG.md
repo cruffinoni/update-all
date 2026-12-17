@@ -45,6 +45,7 @@ All notable changes to this project will be documented in this file.
   and call the release workflow at `@v0.1.0`.
 
 ### Fixed
+- Recognize sudo password prompts across Linux distributions and other Unix variants, including sudo's `[sudo] password for <user>:` and sudo-rs prompts, and normalize the sudo prompt for interactive runs so `--os` no longer hangs waiting for a password.
 - Homebrew's sudo prompt shows the brew command when the root sudo argv cannot be read, reuses the credential verified earlier in the same run so `--os` does not prompt twice, and still offers the recovery hint when sudo's own messages are localized. Long `TMPDIR` values fall back to a short socket path, stale askpass session directories are swept, and repeated failed prompts are capped.
 - The `askpassstub` build refuses to relax verification in release binaries.
 - Availability checks now return a reason (not installed, timed out, or failed) instead of a boolean, so timeouts and probe failures are reported instead of silently skipping tools.
