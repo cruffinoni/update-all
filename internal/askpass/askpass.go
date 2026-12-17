@@ -428,11 +428,11 @@ func (s *Session) handle(ctx context.Context, conn *net.UnixConn, h handler) {
 		s.recordPromptFailure(ErrNoPassword)
 		return
 	}
-	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-	_, _ = io.WriteString(conn, password+"\n")
 	s.mu.Lock()
 	s.served++
 	s.mu.Unlock()
+	_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	_, _ = io.WriteString(conn, password+"\n")
 	s.clearFailure()
 }
 
