@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -76,29 +77,38 @@ func releaseServer(t *testing.T, tag, archiveName string, archive []byte, checks
 	return server
 }
 
-func newTestUpdater(t *testing.T, server *httptest.Server, executable string, platform release.Platform) *updater.Updater {
+func newTestUpdater(t *testing.T, server *httptest.Server, executable string, platform release.Platform, opts ...updater.Option) *updater.Updater {
 	t.Helper()
 	repo, err := release.ParseRepository(Repo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	u, err := updater.New(repo, Binary,
+	options := []updater.Option{
 		updater.WithBaseURL(server.URL),
 		updater.WithHTTPClient(server.Client()),
 		updater.WithExecutable(executable),
 		updater.WithPlatform(platform),
-	)
+	}
+	options = append(options, opts...)
+	u, err := updater.New(repo, Binary, options...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return u
 }
 
-func useUpdater(t *testing.T, u *updater.Updater) {
+func useUpdaterFactory(t *testing.T, factory func(...updater.Option) (*updater.Updater, error)) {
 	t.Helper()
 	previous := newUpdater
-	newUpdater = func() (*updater.Updater, error) { return u, nil }
+	newUpdater = factory
 	t.Cleanup(func() { newUpdater = previous })
+}
+
+func useUpdater(t *testing.T, u *updater.Updater) {
+	t.Helper()
+	useUpdaterFactory(t, func(...updater.Option) (*updater.Updater, error) {
+		return u, nil
+	})
 }
 
 func interactiveForTest(t *testing.T) {
@@ -136,7 +146,7 @@ func TestUpdateReplacesExecutable(t *testing.T) {
 	server := releaseServer(t, "v3.0.1", archiveName, archive, sum)
 	useUpdater(t, newTestUpdater(t, server, executable, platform))
 
-	updated, err := Update(t.Context(), "3.0.0")
+	updated, err := Update(t.Context(), "3.0.0", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,12 +161,149 @@ func TestUpdateReplacesExecutable(t *testing.T) {
 		t.Fatalf("executable content = %q, want new", content)
 	}
 
-	updated, err = Update(t.Context(), "3.0.1")
+	updated, err = Update(t.Context(), "3.0.1", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if updated {
 		t.Fatal("Update() replaced an already-current executable")
+	}
+}
+
+func TestUpdateReportsProgress(t *testing.T) {
+	platform := release.CurrentPlatform()
+	executable := writeExecutable(t, "old")
+	version := mustVersion(t, "3.0.1")
+	archiveName, err := release.ArchiveName(Binary, version, platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, sum := testArchive(t, platform, "new")
+	server := releaseServer(t, "v3.0.1", archiveName, archive, sum)
+	useUpdaterFactory(t, func(opts ...updater.Option) (*updater.Updater, error) {
+		return newTestUpdater(t, server, executable, platform, opts...), nil
+	})
+
+	var out bytes.Buffer
+	updated, err := update(t.Context(), "3.0.0", &out, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated {
+		t.Fatal("update() reported no update for 3.0.0")
+	}
+	text := out.String()
+	if strings.Contains(text, "\r") || strings.Contains(text, "\x1b") {
+		t.Fatalf("plain progress contains terminal controls: %q", text)
+	}
+	for _, want := range []string{
+		"Resolving latest release…",
+		"Fetching checksums for v3.0.1…",
+		"Downloading update-all v3.0.1… 100%",
+		"Verifying archive for v3.0.1…",
+		"Extracting binary for v3.0.1…",
+		"Replacing executable with v3.0.1…",
+		"Done",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("plain progress missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestUpdateWritesProgressToStderr(t *testing.T) {
+	platform := release.CurrentPlatform()
+	executable := writeExecutable(t, "old")
+	version := mustVersion(t, "3.0.1")
+	archiveName, err := release.ArchiveName(Binary, version, platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, sum := testArchive(t, platform, "new")
+	server := releaseServer(t, "v3.0.1", archiveName, archive, sum)
+	useUpdaterFactory(t, func(opts ...updater.Option) (*updater.Updater, error) {
+		return newTestUpdater(t, server, executable, platform, opts...), nil
+	})
+
+	stderrReader, stderrWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdoutReader, stdoutWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousStderr, previousStdout := os.Stderr, os.Stdout
+	os.Stderr, os.Stdout = stderrWriter, stdoutWriter
+	t.Cleanup(func() {
+		os.Stderr, os.Stdout = previousStderr, previousStdout
+		_ = stderrReader.Close()
+		_ = stderrWriter.Close()
+		_ = stdoutReader.Close()
+		_ = stdoutWriter.Close()
+	})
+	updated, updateErr := Update(t.Context(), "3.0.0", true)
+	os.Stderr, os.Stdout = previousStderr, previousStdout
+	if closeErr := stderrWriter.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if closeErr := stdoutWriter.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if !updated {
+		t.Fatal("Update() reported no update for 3.0.0")
+	}
+	stderrOutput, readErr := io.ReadAll(stderrReader)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	stdoutOutput, readErr := io.ReadAll(stdoutReader)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(stdoutOutput) != 0 {
+		t.Fatalf("Update() wrote to stdout: %q", stdoutOutput)
+	}
+	text := string(stderrOutput)
+	if strings.Contains(text, "\r") || strings.Contains(text, "\x1b") {
+		t.Fatalf("plain progress contains terminal controls: %q", text)
+	}
+	if !strings.Contains(text, "Downloading update-all v3.0.1… 100%") {
+		t.Fatalf("stderr progress missing download percentage: %q", text)
+	}
+}
+
+func TestUpdateInteractiveProgressClearsLineOnError(t *testing.T) {
+	platform := release.CurrentPlatform()
+	executable := writeExecutable(t, "old")
+	version := mustVersion(t, "3.0.1")
+	archiveName, err := release.ArchiveName(Binary, version, platform)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, _ := testArchive(t, platform, "new")
+	server := releaseServer(t, "v3.0.1", archiveName, archive, strings.Repeat("0", 64))
+	useUpdaterFactory(t, func(opts ...updater.Option) (*updater.Updater, error) {
+		return newTestUpdater(t, server, executable, platform, opts...), nil
+	})
+
+	var out bytes.Buffer
+	_, err = update(t.Context(), "3.0.0", &out, true)
+	if err == nil {
+		t.Fatal("update() succeeded despite checksum mismatch")
+	}
+	text := out.String()
+	if !strings.Contains(text, "\rDownloading update-all v3.0.1… 100%") {
+		t.Fatalf("interactive progress missing download line: %q", text)
+	}
+	if strings.Contains(text, "\n") {
+		t.Fatalf("interactive progress contains a newline: %q", text)
+	}
+	if !strings.HasSuffix(text, "\r\x1b[2K") {
+		t.Fatalf("interactive progress was not cleared on error: %q", text)
 	}
 }
 
@@ -172,7 +319,7 @@ func TestUpdateRejectsChecksumMismatch(t *testing.T) {
 	server := releaseServer(t, "v3.0.1", archiveName, archive, strings.Repeat("0", 64))
 	useUpdater(t, newTestUpdater(t, server, executable, platform))
 
-	_, err = Update(t.Context(), "3.0.0")
+	_, err = Update(t.Context(), "3.0.0", false)
 	if err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Fatalf("Update() error = %v, want checksum failure", err)
 	}
@@ -192,7 +339,7 @@ func TestUpdateNoRelease(t *testing.T) {
 	t.Cleanup(server.Close)
 	useUpdater(t, newTestUpdater(t, server, executable, platform))
 
-	_, err := Update(t.Context(), "3.0.0")
+	_, err := Update(t.Context(), "3.0.0", false)
 	if !errors.Is(err, release.ErrNoRelease) {
 		t.Fatalf("Update() error = %v, want release.ErrNoRelease", err)
 	}
@@ -223,7 +370,7 @@ func TestUpdateRejectsArchiveDownloadFailure(t *testing.T) {
 	t.Cleanup(server.Close)
 	useUpdater(t, newTestUpdater(t, server, executable, platform))
 
-	_, err = Update(t.Context(), "3.0.0")
+	_, err = Update(t.Context(), "3.0.0", false)
 	if err == nil || !strings.Contains(err.Error(), "500") {
 		t.Fatalf("Update() error = %v, want a download failure", err)
 	}
@@ -243,7 +390,7 @@ func TestUpdateDevelopmentBuild(t *testing.T) {
 	t.Cleanup(server.Close)
 	useUpdater(t, newTestUpdater(t, server, executable, platform))
 
-	_, err := Update(t.Context(), "dev")
+	_, err := Update(t.Context(), "dev", false)
 	if err == nil || !strings.Contains(err.Error(), "development build") {
 		t.Fatalf("Update() error = %v, want development-build guidance", err)
 	}
