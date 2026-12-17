@@ -9,6 +9,7 @@ import (
 
 	"github.com/cruffinoni/goreleasekit/release"
 	"github.com/cruffinoni/update-all/internal/config"
+	"github.com/cruffinoni/update-all/internal/selfupdate"
 	"github.com/cruffinoni/update-all/internal/updater"
 )
 
@@ -47,7 +48,9 @@ func TestRemovedFeaturesAreAbsent(t *testing.T) {
 
 func TestUpdateCommandWithoutRelease(t *testing.T) {
 	previous := updateSelf
-	updateSelf = func(context.Context, string) (bool, error) {
+	plain := true
+	updateSelf = func(_ context.Context, _ string, gotPlain bool) (bool, error) {
+		plain = gotPlain
 		return false, release.ErrNoRelease
 	}
 	t.Cleanup(func() { updateSelf = previous })
@@ -64,8 +67,43 @@ func TestUpdateCommandWithoutRelease(t *testing.T) {
 	if code := ExitCode(err); code != 1 {
 		t.Fatalf("ExitCode() = %d, want 1", code)
 	}
+	if plain {
+		t.Fatal("explicit update requested plain progress")
+	}
 	if strings.Contains(out.String(), "already up to date") || strings.Contains(out.String(), "updated successfully") {
 		t.Fatalf("unexpected success output: %q", out.String())
+	}
+}
+
+func TestAutomaticSelfUpdatePassesPlainMode(t *testing.T) {
+	previousRelease := isReleaseBuild
+	isReleaseBuild = func() bool { return true }
+	t.Cleanup(func() { isReleaseBuild = previousRelease })
+
+	previousTerminal := selfUpdateTerminal
+	selfUpdateTerminal = func() bool { return true }
+	t.Cleanup(func() { selfUpdateTerminal = previousTerminal })
+
+	previousAsk := askSelfUpdate
+	askSelfUpdate = func(context.Context, string) (bool, string) { return true, "" }
+	t.Cleanup(func() { askSelfUpdate = previousAsk })
+
+	previousUpdate := updateSelf
+	called := false
+	gotPlain := false
+	updateSelf = func(_ context.Context, _ string, plain bool) (bool, error) {
+		called = true
+		gotPlain = plain
+		return false, nil
+	}
+	t.Cleanup(func() { updateSelf = previousUpdate })
+	t.Setenv(selfupdate.SkipEnv, "")
+
+	if err := runSelfUpdate(t.Context(), "3.0.0", true); err != nil {
+		t.Fatal(err)
+	}
+	if !called || !gotPlain {
+		t.Fatalf("runSelfUpdate() called=%t plain=%t, want called=true plain=true", called, gotPlain)
 	}
 }
 

@@ -114,6 +114,44 @@ func selfUpdateCheckEnabled(release, terminal bool, skipEnv string) bool {
 	return release && terminal && skipEnv == ""
 }
 
+// askSelfUpdate, selfUpdateTerminal, and updateSelf are replaced by tests to
+// exercise self-update flows without a live GitHub release or terminal.
+var (
+	askSelfUpdate      = selfupdate.AskUpdate
+	selfUpdateTerminal = runner.IsTerminal
+	updateSelf         = selfupdate.Update
+)
+
+func runSelfUpdate(ctx context.Context, version string, plain bool) error {
+	if !selfUpdateCheckEnabled(isReleaseBuild(), selfUpdateTerminal(), os.Getenv(selfupdate.SkipEnv)) {
+		return nil
+	}
+	if update, declined := askSelfUpdate(ctx, version); update {
+		updated, err := updateSelf(ctx, version, plain)
+		switch {
+		case err != nil:
+			fmt.Println("⚠ Self-update failed — continuing with the current version.")
+		case !updated:
+			fmt.Println("update-all is already up to date.")
+		default:
+			exe, e := os.Executable()
+			if e != nil {
+				fmt.Printf("⚠ Could not re-exec update-all: %v\n", e)
+				return nil
+			}
+			env := append(os.Environ(), selfupdate.SkipEnv+"=1")
+			return syscall.Exec(exe, os.Args, env)
+		}
+		return nil
+	} else if declined != "" {
+		if err := selfupdate.MarkDeclined(declined); err != nil {
+			fmt.Printf("⚠ Could not record declined version: %v\n", err)
+		}
+		fmt.Println("Run 'update-all update' to update later.")
+	}
+	return nil
+}
+
 // run executes the selected updaters and prints the failure, summary, and
 // version reports.
 func run(ctx context.Context, options config.Options, version string) error {
@@ -123,29 +161,8 @@ func run(ctx context.Context, options config.Options, version string) error {
 	// Clean up askpass sessions left behind by a killed run.
 	runner.SweepAskpass(24 * time.Hour)
 
-	if selfUpdateCheckEnabled(isReleaseBuild(), runner.IsTerminal(), os.Getenv(selfupdate.SkipEnv)) {
-		if update, declined := selfupdate.AskUpdate(ctx, version); update {
-			updated, err := selfupdate.Update(ctx, version)
-			switch {
-			case err != nil:
-				fmt.Println("⚠ Self-update failed — continuing with the current version.")
-			case !updated:
-				fmt.Println("update-all is already up to date.")
-			default:
-				exe, e := os.Executable()
-				if e != nil {
-					fmt.Printf("⚠ Could not re-exec update-all: %v\n", e)
-					break
-				}
-				env := append(os.Environ(), selfupdate.SkipEnv+"=1")
-				return syscall.Exec(exe, os.Args, env)
-			}
-		} else if declined != "" {
-			if err := selfupdate.MarkDeclined(declined); err != nil {
-				fmt.Printf("⚠ Could not record declined version: %v\n", err)
-			}
-			fmt.Println("Run 'update-all update' to update later.")
-		}
+	if err := runSelfUpdate(ctx, version, options.Plain); err != nil {
+		return err
 	}
 	if ctx.Err() != nil {
 		fmt.Println(ui.Paint(color, ui.Yellow, "Run cancelled."))
@@ -311,15 +328,11 @@ func run(ctx context.Context, options config.Options, version string) error {
 	return nil
 }
 
-// updateSelf is replaced by tests to exercise the update command without a
-// live GitHub release.
-var updateSelf = selfupdate.Update
-
 func newUpdateCommand(version string) *cobra.Command {
 	return &cobra.Command{Use: "update", Short: "Update update-all from GitHub Releases", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		ctx, cancel := interruptContext(cmd.Context())
 		defer cancel()
-		updated, err := updateSelf(ctx, version)
+		updated, err := updateSelf(ctx, version, false)
 		if err != nil {
 			return err
 		}
