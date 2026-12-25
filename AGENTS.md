@@ -41,7 +41,9 @@ set; no external directory is scanned by default. There is no config file.
 
 The filename stem is the lowercase slug. It is the internal updater key and the
 case-insensitive selector used by `--only` and `--skip`, so existing selectors
-such as `--only BREW` continue to work.
+such as `--only BREW` continue to work. Filenames must be lowercase; mixed-case
+or uppercase filenames are rejected rather than normalized, consistently on
+case-sensitive and case-insensitive filesystems.
 
 Built-in slugs: `brew`, `apt`, `snap`, `flatpak`, `mas`, `npm`, `pnpm`, `yarn`,
 `pipx`, `rust`, `cargo`, `asdf`, `mise`, `tailscale`, `hermes`, `claude`, `omz`.

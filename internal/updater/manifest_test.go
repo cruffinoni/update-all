@@ -182,38 +182,12 @@ func TestLoadDirDiscoversSortsAndValidates(t *testing.T) {
 	}
 }
 
-func TestLoadDirNormalizesCaseAndRejectsDuplicateSlug(t *testing.T) {
+func TestLoadDirRejectsUppercaseSlug(t *testing.T) {
 	dir := t.TempDir()
 	writeManifest(t, dir, "TOOL.yaml", validManifest)
-	updaters, err := LoadDir(dir)
-	if err != nil {
-		t.Fatalf("LoadDir() single case-variant error = %v", err)
-	}
-	if len(updaters) != 1 {
-		t.Fatalf("single case-variant updaters = %d, want 1", len(updaters))
-	}
-	if updaters[0].Label != "tool" {
-		t.Fatalf("single case-variant label = %q, want tool", updaters[0].Label)
-	}
-
-	writeManifest(t, dir, "tool.yaml", validManifest)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) == 1 {
-		updaters, err = LoadDir(dir)
-		if err != nil {
-			t.Fatalf("LoadDir() on case-insensitive filesystem = %v", err)
-		}
-		if len(updaters) != 1 || updaters[0].Label != "tool" {
-			t.Fatalf("case-insensitive load updaters = %v, want one tool", updaters)
-		}
-		return
-	}
-	_, err = LoadDir(dir)
-	if err == nil || !strings.Contains(err.Error(), `duplicate slug "tool"`) {
-		t.Fatalf("LoadDir() error = %v, want duplicate slug", err)
+	_, err := LoadDir(dir)
+	if err == nil || !strings.Contains(err.Error(), `invalid slug "TOOL"`) {
+		t.Fatalf("LoadDir() error = %v, want invalid uppercase slug", err)
 	}
 }
 

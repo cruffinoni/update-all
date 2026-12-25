@@ -601,7 +601,7 @@ func Builtins() ([]Updater, error) {
 		if readErr != nil {
 			return nil, fmt.Errorf("read embedded manifest %s: %w", path, readErr)
 		}
-		slug := strings.ToLower(strings.TrimSuffix(entry.Name(), manifestFileSuffix))
+		slug := strings.TrimSuffix(entry.Name(), manifestFileSuffix)
 		if !slugRE.MatchString(slug) {
 			return nil, fmt.Errorf("embedded manifest %s: invalid slug %q", path, slug)
 		}
@@ -641,7 +641,7 @@ func LoadDir(dir string) ([]Updater, error) {
 		if readErr != nil {
 			return nil, fmt.Errorf("read manifest %s: %w", path, readErr)
 		}
-		slug := strings.ToLower(strings.TrimSuffix(entry.Name(), manifestFileSuffix))
+		slug := strings.TrimSuffix(entry.Name(), manifestFileSuffix)
 		if !slugRE.MatchString(slug) {
 			return nil, fmt.Errorf("manifest %s: invalid slug %q", path, slug)
 		}

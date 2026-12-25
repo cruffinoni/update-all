@@ -67,7 +67,7 @@ Use `update-all --help` for help and `update-all completion` to generate shell c
 
 ## Updater manifests and plugins
 
-Each updater is one YAML manifest. Built-in manifests are embedded in the binary under `internal/updater/builtin/*.yaml`; external manifests are loaded only when `--plugin-dir DIR` or `UPDATE_ALL_PLUGIN_DIR` is set. The filename stem is the lowercase slug used as the updater key and as the case-insensitive `--only`/`--skip` selector, so `--only BREW` matches `brew.yaml`.
+Each updater is one YAML manifest. Built-in manifests are embedded in the binary under `internal/updater/builtin/*.yaml`; external manifests are loaded only when `--plugin-dir DIR` or `UPDATE_ALL_PLUGIN_DIR` is set. The filename stem is the lowercase slug used as the updater key and as the case-insensitive `--only`/`--skip` selector, so `--only BREW` matches `brew.yaml`. Filenames must be lowercase; uppercase or mixed-case filenames are rejected, not normalized, so behavior is identical on case-sensitive and case-insensitive filesystems.
 
 A manifest requires `version: 1`, `name`, `description`, a Bash `check` script, and either an `update` Bash block or an ordered list of update steps. Optional settings live under `execution`: `mode` (`sequential` by default, or `parallel`), `order`, `requires_os`, `shell` (`bash` by default, or `login` for update steps via `bash -lc`), `continue_on_error` (default `true`), `error_lines` (default `20`), and `env`. Availability checks always run in non-login Bash so user profiles cannot affect probing. List steps require `run` and may set `platforms` (GOOS strings) and `prompt` (`auto`, `sudo`, or `askpass`).
 
