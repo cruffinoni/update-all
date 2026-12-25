@@ -1,0 +1,14 @@
+version: 1
+name: OMZ
+description: Oh My Zsh
+check: |
+  [ -d "$HOME/.oh-my-zsh" ]
+execution:
+  mode: parallel
+  order: 170
+  shell: login
+  continue_on_error: true
+  error_lines: 15
+update:
+  - run: |
+      RUNZSH=no CHSH=no KEEP_ZSHRC=yes env ZSH="$HOME/.oh-my-zsh" sh "$HOME/.oh-my-zsh/tools/upgrade.sh" || git -C "$HOME/.oh-my-zsh" pull --rebase --autostash

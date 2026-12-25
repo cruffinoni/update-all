@@ -1,0 +1,14 @@
+version: 1
+name: TAILSCALE
+description: Tailscale
+check: |
+  command -v tailscale >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 140
+  shell: login
+  continue_on_error: true
+  error_lines: 15
+update:
+  - run: sudo tailscale update
+    prompt: sudo

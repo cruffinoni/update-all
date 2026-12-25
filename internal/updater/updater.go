@@ -1,16 +1,14 @@
-// Package updater defines the catalog of tools that update-all can update.
+// Package updater defines updater manifests and tool availability and version
+// probes.
 package updater
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +21,30 @@ const probeTimeout = 5 * time.Second
 // current platform.
 var ErrUnavailable = errors.New("tool unavailable")
 
+// PromptMode selects how the runner handles interactive input for a step.
+type PromptMode uint8
+
+const (
+	// PromptDefault runs the step without interactive prompt handling.
+	PromptDefault PromptMode = iota
+	// PromptAuto answers yes/no questions through a PTY.
+	PromptAuto
+	// PromptSudo answers sudo password prompts through the broker.
+	PromptSudo
+	// PromptAskpass routes sudo through update-all's askpass helper.
+	PromptAskpass
+)
+
+// ShellMode selects how a manifest script is invoked through Bash.
+type ShellMode uint8
+
+const (
+	// ShellBash runs a non-login Bash process.
+	ShellBash ShellMode = iota
+	// ShellLogin runs a login Bash process.
+	ShellLogin
+)
+
 // Spec describes how to detect a tool and read its version.
 type Spec struct {
 	Executable  string
@@ -31,47 +53,36 @@ type Spec struct {
 	LoginShell  bool
 }
 
-// Updater is one labeled update step with an availability check and shell
-// commands. Check returns nil when the tool is available, ErrUnavailable when
-// it is not installed, and a probe error when the check itself fails.
+// Step is one Bash script executed as part of an updater. Platforms restricts
+// the step to the listed GOOS values. Prompt overrides the updater's default
+// prompt handling for the step.
+type Step struct {
+	Run       string
+	Platforms []string
+	Prompt    PromptMode
+}
+
+// Updater is one labeled update job with availability check and shell steps.
+// Label is the stable slug used by selectors and runner events. Name is the
+// display name for reports and the dashboard.
 type Updater struct {
 	Label       string
+	Name        string
 	Description string
-	Commands    []string
-	// Env holds KEY=value entries added to the updater's environment. It lets a
-	// catalog entry opt out of an interactive prompt without changing the
-	// command line shown in reports.
-	Env        []string
-	Check      func(context.Context) error
-	Sequential bool
-	RequiresOS bool
-	NeedsSudo  bool
-	// SudoAskpass reports whether a command may invoke sudo itself. Such
-	// commands run in a dedicated session without a controlling terminal where
-	// sudo reads the password from update-all's askpass helper instead.
-	SudoAskpass func(cmdline string) bool
+	Steps       []Step
+	// Env holds KEY=value entries added to every step's environment.
+	Env []string
+	// Check returns nil when the tool is available, ErrUnavailable when it is
+	// not installed, and a probe error when the check itself fails.
+	Check       func(context.Context) error
+	Sequential  bool
+	RequiresOS  bool
+	Order       int
+	NeedsSudo   bool
+	StopOnError bool
 	ErrorLines  int
-	AutoAnswer  bool
-}
-
-var commandSpecs = map[string]Spec{
-	"brew": {Executable: "brew", VersionArgs: []string{"--version"}}, "apt": {Executable: "apt"},
-	"snap": {Executable: "snap"}, "flatpak": {Executable: "flatpak"},
-	"mas":            {Executable: "mas", Platforms: []string{"darwin"}},
-	"softwareupdate": {Executable: "softwareupdate", Platforms: []string{"darwin"}},
-	"npm":            {Executable: "npm", VersionArgs: []string{"-v"}, LoginShell: true},
-	"pnpm":           {Executable: "pnpm", VersionArgs: []string{"-v"}, LoginShell: true},
-	"yarn":           {Executable: "yarn", VersionArgs: []string{"-v"}, LoginShell: true},
-	"pipx":           {Executable: "pipx"}, "rustup": {Executable: "rustup"},
-	"cargo-install-update": {Executable: "cargo-install-update"}, "asdf": {Executable: "asdf"},
-	"mise": {Executable: "mise"}, "tailscale": {Executable: "tailscale"},
-	"hermes": {Executable: "hermes"}, "claude": {Executable: "claude", VersionArgs: []string{"--version"}},
-	"code": {Executable: "code", VersionArgs: []string{"--version"}, Platforms: []string{"darwin"}},
-}
-
-// shellPrefix loads NVM when the user installed Node tooling through it.
-func shellPrefix() string {
-	return `export NVM_DIR="$HOME/.nvm"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1; `
+	Shell       ShellMode
+	Dir         string
 }
 
 // shellCommand builds a login-shell command whose process group is killed when
@@ -89,18 +100,39 @@ func shellCommand(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// shellArgv returns the Bash invocation for mode and script. Interactive mode
+// disables echo on the command line before running the script.
+func shellArgv(mode ShellMode, script string, interactive bool) []string {
+	flag := "-c"
+	if mode == ShellLogin {
+		flag = "-lc"
+	}
+	if interactive {
+		script = "stty -echo 2>/dev/null; " + script
+	}
+	return []string{flag, script}
+}
+
+// loginShellPrefix loads NVM when the user installed Node tooling through it.
+func loginShellPrefix() string {
+	return `export NVM_DIR="$HOME/.nvm"; [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1; `
+}
+
 // loginShellProbe reports whether name resolves inside a login shell. It
 // returns ErrUnavailable when the command is absent, the probe context error
 // when the shell does not answer in time, and the shell error otherwise.
 func loginShellProbe(ctx context.Context, name string) error {
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	cmd := shellCommand(probeCtx, "-lc", "export NVM_DIR=\"$HOME/.nvm\"; [ -s \"$NVM_DIR/nvm.sh\" ] && . \"$NVM_DIR/nvm.sh\" >/dev/null 2>&1; command -v \"$1\"", "update-all", name)
+	cmd := shellCommand(probeCtx, "-lc", loginShellPrefix()+`command -v "$1"`, "update-all", name)
 	err := cmd.Run()
 	if err == nil {
 		return nil
 	}
 	if probeCtx.Err() != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return probeCtx.Err()
 	}
 	if _, ok := errors.AsType[*exec.ExitError](err); ok {
@@ -144,110 +176,60 @@ func (s Spec) Available() bool {
 	return s.AvailableContext(context.Background())
 }
 
-// AvailableContext reports whether the named tool from the catalog is
-// installed, bounding shell probes with ctx.
+// AvailableContext reports whether the named tool is installed, bounding shell
+// probes with ctx.
 func AvailableContext(ctx context.Context, name string) bool {
-	spec, ok := commandSpecs[name]
-	return ok && spec.AvailableContext(ctx)
+	return (Spec{Executable: name}).AvailableContext(ctx)
 }
 
-// Available reports whether the named tool from the catalog is installed.
+// Available reports whether the named tool is installed.
 func Available(name string) bool {
 	return AvailableContext(context.Background(), name)
 }
 
-// brewCommands returns the Homebrew update commands for the current platform.
-func brewCommands() []string {
-	commands := []string{"brew update", "brew upgrade"}
-	if runtime.GOOS == "darwin" {
-		commands = append(commands, "brew upgrade --cask --greedy")
-	}
-	return append(commands, "brew autoremove", "brew cleanup --prune=all", "brew doctor || true")
-}
-
-// brewSudoAskpass reports whether a Homebrew command can ask for a password on
-// its own. Only macOS cask upgrades remove files through sudo; Linux upgrades
-// keep the default execution mode so their behavior is unchanged.
-func brewSudoAskpass() func(string) bool {
-	if runtime.GOOS != "darwin" {
+// WithEnv returns the process environment with overrides applied, replacing
+// existing keys so an updater's values win over inherited ones.
+func WithEnv(overrides []string) []string {
+	if len(overrides) == 0 {
 		return nil
 	}
-	return func(cmdline string) bool {
-		return strings.HasPrefix(cmdline, "brew upgrade")
-	}
-}
-
-// yarnV1Present reports whether the installed Yarn is version 1, or why that
-// cannot be determined.
-func yarnV1Present(ctx context.Context) error {
-	if err := commandSpecs["yarn"].Check(ctx); err != nil {
-		if errors.Is(err, ErrUnavailable) {
-			return ErrUnavailable
+	keys := make(map[string]bool, len(overrides))
+	for _, entry := range overrides {
+		if key, _, found := strings.Cut(entry, "="); found {
+			keys[key] = true
 		}
-		return err
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	cmd := shellCommand(probeCtx, "-lc", shellPrefix()+"yarn --version")
-	var output bytes.Buffer
-	cmd.Stdout = &output
-	if err := cmd.Run(); err != nil {
-		if probeCtx.Err() != nil {
-			return probeCtx.Err()
+	env := make([]string, 0, len(overrides))
+	for _, entry := range os.Environ() {
+		if key, _, found := strings.Cut(entry, "="); found && keys[key] {
+			continue
 		}
-		if _, ok := errors.AsType[*exec.ExitError](err); ok {
-			return ErrUnavailable
-		}
-		return err
+		env = append(env, entry)
 	}
-	parts := strings.Split(strings.TrimSpace(output.String()), ".")
-	major, err := strconv.Atoi(parts[0])
-	if err != nil || major != 1 {
-		return ErrUnavailable
-	}
-	return nil
-}
-
-// All returns the updater catalog in execution order.
-func All() []Updater {
-	return []Updater{
-		{Label: "BREW", Description: "Homebrew formulae & casks", Check: commandSpecs["brew"].Check, Sequential: true, Commands: brewCommands(), Env: []string{"HOMEBREW_NO_ASK=1"}, ErrorLines: 30, AutoAnswer: true, SudoAskpass: brewSudoAskpass()},
-		{Label: "APT", Description: "APT system packages", Check: commandSpecs["apt"].Check, Sequential: true, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo apt update", "sudo apt full-upgrade -y", "sudo apt autoremove -y", "sudo apt clean"}, ErrorLines: 20},
-		{Label: "SNAP", Description: "Snap packages", Check: commandSpecs["snap"].Check, RequiresOS: true, NeedsSudo: true, Commands: []string{"sudo snap refresh"}, ErrorLines: 15},
-		{Label: "FLATPAK", Description: "Flatpak packages", Check: commandSpecs["flatpak"].Check, Commands: []string{"flatpak update -y"}, ErrorLines: 15},
-		{Label: "MAS", Description: "Mac App Store", Check: commandSpecs["mas"].Check, Commands: []string{"mas upgrade"}, ErrorLines: 10},
-		{Label: "NPM", Description: "npm global packages", Check: commandSpecs["npm"].Check, Commands: []string{shellPrefix() + "npm update -g"}, ErrorLines: 20},
-		{Label: "PNPM", Description: "pnpm global packages", Check: commandSpecs["pnpm"].Check, Commands: []string{shellPrefix() + "pnpm update -g"}, ErrorLines: 10},
-		{Label: "YARN", Description: "Yarn global packages", Check: yarnV1Present, Commands: []string{shellPrefix() + "yarn global upgrade"}, ErrorLines: 15},
-		{Label: "PIPX", Description: "pipx packages", Check: commandSpecs["pipx"].Check, Commands: []string{"pipx upgrade-all --include-injected"}, ErrorLines: 25},
-		{Label: "RUST", Description: "Rust toolchain (rustup)", Check: commandSpecs["rustup"].Check, Commands: []string{"rustup self update && rustup update"}, ErrorLines: 15},
-		{Label: "CARGO", Description: "Cargo-installed binaries", Check: commandSpecs["cargo-install-update"].Check, Commands: []string{"cargo install-update -a"}, ErrorLines: 30},
-		{Label: "ASDF", Description: "asdf plugins", Check: commandSpecs["asdf"].Check, Commands: []string{"asdf update && asdf plugin-update --all"}, ErrorLines: 15},
-		{Label: "MISE", Description: "mise toolchain", Check: commandSpecs["mise"].Check, Commands: []string{"mise self-update -y && mise upgrade -y"}, ErrorLines: 10},
-		{Label: "TAILSCALE", Description: "Tailscale", Check: commandSpecs["tailscale"].Check, NeedsSudo: true, Commands: []string{"sudo tailscale update"}, ErrorLines: 15},
-		{Label: "HERMES", Description: "Hermes Agent CLI", Check: commandSpecs["hermes"].Check, Commands: []string{"hermes update"}, ErrorLines: 15},
-		{Label: "CLAUDE", Description: "Claude CLI", Check: commandSpecs["claude"].Check, Commands: []string{"claude update"}, ErrorLines: 10},
-		{Label: "OMZ", Description: "Oh My Zsh", Check: func(context.Context) error {
-			home, _ := os.UserHomeDir()
-			info, err := os.Stat(filepath.Join(home, ".oh-my-zsh"))
-			if err != nil || !info.IsDir() {
-				return ErrUnavailable
-			}
-			return nil
-		}, Commands: []string{`RUNZSH=no CHSH=no KEEP_ZSHRC=yes env ZSH="$HOME/.oh-my-zsh" sh "$HOME/.oh-my-zsh/tools/upgrade.sh" || git -C "$HOME/.oh-my-zsh" pull --rebase --autostash`}, ErrorLines: 15},
-	}
+	return append(env, overrides...)
 }
 
 // VersionSpecs returns the tools whose versions are printed after a run.
 func VersionSpecs() []Spec {
-	return []Spec{commandSpecs["brew"], {Executable: "node", VersionArgs: []string{"-v"}}, commandSpecs["npm"], commandSpecs["pnpm"], commandSpecs["yarn"], {Executable: "rustc", VersionArgs: []string{"-V"}}, {Executable: "go", VersionArgs: []string{"version"}}, {Executable: "python3", VersionArgs: []string{"--version"}}, commandSpecs["code"], commandSpecs["claude"]}
+	return []Spec{
+		{Executable: "brew", VersionArgs: []string{"--version"}},
+		{Executable: "node", VersionArgs: []string{"-v"}},
+		{Executable: "npm", VersionArgs: []string{"-v"}, LoginShell: true},
+		{Executable: "pnpm", VersionArgs: []string{"-v"}, LoginShell: true},
+		{Executable: "yarn", VersionArgs: []string{"-v"}, LoginShell: true},
+		{Executable: "rustc", VersionArgs: []string{"-V"}},
+		{Executable: "go", VersionArgs: []string{"version"}},
+		{Executable: "python3", VersionArgs: []string{"--version"}},
+		{Executable: "code", VersionArgs: []string{"--version"}, Platforms: []string{"darwin"}},
+		{Executable: "claude", VersionArgs: []string{"--version"}},
+	}
 }
 
 // VersionCommandContext builds a cancellable version command.
 func (s Spec) VersionCommandContext(ctx context.Context) *exec.Cmd {
 	args := append([]string{s.Executable}, s.VersionArgs...)
 	if s.LoginShell {
-		return shellCommand(ctx, "-lc", shellPrefix()+strings.Join(args, " "))
+		return shellCommand(ctx, "-lc", loginShellPrefix()+strings.Join(args, " "))
 	}
 	return exec.CommandContext(ctx, args[0], args[1:]...)
 }
@@ -257,5 +239,28 @@ func (s Spec) VersionCommand() *exec.Cmd {
 	return s.VersionCommandContext(context.Background())
 }
 
-// String formats the updater as its label and description.
-func (u Updater) String() string { return fmt.Sprintf("%s: %s", u.Label, u.Description) }
+// DisplayName returns Name when set, otherwise the slug Label.
+func (u Updater) DisplayName() string {
+	if u.Name != "" {
+		return u.Name
+	}
+	return u.Label
+}
+
+// String formats the updater as its display name and description.
+func (u Updater) String() string {
+	return fmt.Sprintf("%s: %s", u.DisplayName(), u.Description)
+}
+
+// UsesSudo reports whether any step requests the sudo broker.
+func (u Updater) UsesSudo() bool {
+	if u.NeedsSudo {
+		return true
+	}
+	for _, step := range u.Steps {
+		if step.Prompt == PromptSudo {
+			return true
+		}
+	}
+	return false
+}

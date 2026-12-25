@@ -1,0 +1,23 @@
+version: 1
+name: YARN
+description: Yarn global packages
+check: |
+  export NVM_DIR="$HOME/.nvm"
+  [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
+  command -v yarn >/dev/null 2>&1 || exit 1
+  version="$(yarn --version 2>/dev/null)" || exit 1
+  case "$version" in
+    1.*) exit 0 ;;
+    *) exit 1 ;;
+  esac
+execution:
+  mode: parallel
+  order: 80
+  shell: login
+  continue_on_error: true
+  error_lines: 15
+update:
+  - run: |
+      export NVM_DIR="$HOME/.nvm"
+      [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
+      yarn global upgrade

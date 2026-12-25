@@ -1,0 +1,13 @@
+version: 1
+name: RUST
+description: Rust toolchain (rustup)
+check: |
+  command -v rustup >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 100
+  shell: login
+  continue_on_error: true
+  error_lines: 15
+update:
+  - run: rustup self update && rustup update

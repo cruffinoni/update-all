@@ -1,0 +1,13 @@
+version: 1
+name: FLATPAK
+description: Flatpak packages
+check: |
+  command -v flatpak >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 40
+  shell: login
+  continue_on_error: true
+  error_lines: 15
+update:
+  - run: flatpak update -y

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -116,6 +117,44 @@ func TestFilterOnlySkipAndOS(t *testing.T) {
 	got = filter(all, config.Options{})
 	if len(got) != 2 || got[0].Label != "BREW" || got[1].Label != "NPM" {
 		t.Fatalf("default labels=%v", got)
+	}
+}
+
+func TestFilterUsesCaseInsensitiveSlugs(t *testing.T) {
+	all := []updater.Updater{{Label: "brew"}, {Label: "npm"}, {Label: "apt", RequiresOS: true}}
+	got := filter(all, config.Options{Only: "BREW,Apt", Skip: "APT", OS: true})
+	if len(got) != 1 || got[0].Label != "brew" {
+		t.Fatalf("filtered labels=%v, want [brew]", got)
+	}
+}
+
+func TestOSUpdaterPreservesLoginShell(t *testing.T) {
+	u := newOSUpdater([]string{"sudo apt full-upgrade -y", "sudo apt autoremove -y"})
+	if u.Shell != updater.ShellLogin {
+		t.Fatalf("OS updater shell = %v, want login shell", u.Shell)
+	}
+	if !u.UsesSudo() || !u.Sequential || len(u.Steps) != 2 {
+		t.Fatalf("OS updater = %+v, want sequential sudo steps", u)
+	}
+	for _, step := range u.Steps {
+		if step.Prompt != updater.PromptSudo {
+			t.Fatalf("OS step %q prompt = %v, want sudo", step.Run, step.Prompt)
+		}
+	}
+}
+
+func TestInvalidPluginDirFailsBeforeRunning(t *testing.T) {
+	cmd := NewRoot("9.8.7")
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--plugin-dir", filepath.Join(t.TempDir(), "missing"), "--only", "nope"})
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "plugin directory") {
+		t.Fatalf("Execute() error = %v, want plugin directory error", err)
+	}
+	if code := ExitCode(err); code != 1 {
+		t.Fatalf("ExitCode() = %d, want 1", code)
 	}
 }
 

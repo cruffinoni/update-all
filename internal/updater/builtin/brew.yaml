@@ -1,0 +1,31 @@
+version: 1
+name: BREW
+description: Homebrew formulae & casks
+check: |
+  command -v brew >/dev/null 2>&1
+execution:
+  mode: sequential
+  order: 10
+  shell: login
+  continue_on_error: true
+  error_lines: 30
+  env:
+    HOMEBREW_NO_ASK: "1"
+update:
+  - run: brew update
+    prompt: auto
+  - run: brew upgrade
+    platforms: [darwin]
+    prompt: askpass
+  - run: brew upgrade
+    platforms: [linux]
+    prompt: auto
+  - run: brew upgrade --cask --greedy
+    platforms: [darwin]
+    prompt: askpass
+  - run: brew autoremove
+    prompt: auto
+  - run: brew cleanup --prune=all
+    prompt: auto
+  - run: brew doctor || true
+    prompt: auto
