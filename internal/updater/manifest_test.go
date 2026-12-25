@@ -186,7 +186,14 @@ func TestLoadDirRejectsDuplicateNormalizedSlug(t *testing.T) {
 	dir := t.TempDir()
 	writeManifest(t, dir, "tool.yaml", validManifest)
 	writeManifest(t, dir, "TOOL.yaml", validManifest)
-	_, err := LoadDir(dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Skip("filesystem collapses case-variant filenames")
+	}
+	_, err = LoadDir(dir)
 	if err == nil || !strings.Contains(err.Error(), `duplicate slug "tool"`) {
 		t.Fatalf("LoadDir() error = %v, want duplicate slug", err)
 	}
