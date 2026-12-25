@@ -183,6 +183,14 @@ func fakeBin(t *testing.T, tools map[string]string) string {
 	return dir
 }
 
+func writePluginManifest(t *testing.T, dir, name, content string) {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write plugin manifest %s: %v", name, err)
+	}
+}
+
 // writeShellProfiles makes login shells keep the fake tool directory first.
 // macOS /etc/profile rebuilds PATH, which would otherwise hide the fixtures.
 func writeShellProfiles(t *testing.T, home, fakeBinPath string) {
@@ -1057,4 +1065,201 @@ func TestShortTerminal(t *testing.T) {
 	requireExit(t, res, 0)
 	requireContains(t, res.output, "\x1b[?25l", "\x1b[?25h")
 	requireContains(t, plain(res.output), "BREW", "succeeded")
+}
+
+func TestExternalPluginPlain(t *testing.T) {
+	pluginDir := t.TempDir()
+	writePluginManifest(t, pluginDir, "custom.yaml", `version: 1
+name: CUSTOM
+description: External custom updater
+check: command -v custom-tool >/dev/null 2>&1
+update: echo "custom plugin updated"
+`)
+	tools := versionTools()
+	tools["brew"] = brewScript
+	tools["custom-tool"] = `echo "custom tool"`
+	res := runCLI(t, runConfig{
+		args:  []string{"--plugin-dir", pluginDir, "--only", "custom", "--plain"},
+		tools: tools,
+	})
+	requireExit(t, res, 0)
+	text := plain(res.output)
+	requireContains(t, text, "$ echo \"custom plugin updated\"", "custom plugin updated", "CUSTOM", "succeeded")
+	requireNotContains(t, text, "$ brew update", "Upgrading 2 formulae")
+}
+
+func TestExternalPluginRejectsSudoPrompt(t *testing.T) {
+	pluginDir := t.TempDir()
+	writePluginManifest(t, pluginDir, "custom.yaml", `version: 1
+name: CUSTOM
+description: Privileged external updater
+check: touch check-ran
+update:
+  - run: touch update-ran
+    prompt: sudo
+`)
+	res := runCLI(t, runConfig{
+		args:   []string{"--plugin-dir", pluginDir, "--only", "custom", "--plain"},
+		tools:  versionTools(),
+		nonTTY: true,
+	})
+	requireExit(t, res, 1)
+	requireContains(t, plain(res.output), "only available to embedded manifests", "sudo")
+	for _, name := range []string{"check-ran", "update-ran"} {
+		if _, err := os.Stat(filepath.Join(pluginDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("rejected plugin ran script marker %s: stat error=%v", name, err)
+		}
+	}
+}
+
+func TestExternalPluginUnavailableSkips(t *testing.T) {
+	pluginDir := t.TempDir()
+	writePluginManifest(t, pluginDir, "custom.yaml", `version: 1
+name: CUSTOM
+description: Unavailable external updater
+check: exit 1
+update: touch update-ran && echo "custom plugin should not run"
+`)
+	res := runCLI(t, runConfig{
+		args:  []string{"--plugin-dir", pluginDir, "--only", "custom", "--plain"},
+		tools: versionTools(),
+	})
+	requireExit(t, res, 0)
+	text := plain(res.output)
+	requireNotContains(t, text, "custom plugin should not run", "$ echo", "CUSTOM", "succeeded")
+	if _, err := os.Stat(filepath.Join(pluginDir, "update-ran")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unavailable plugin ran its update: stat error=%v", err)
+	}
+}
+
+func TestExternalPluginFailureReport(t *testing.T) {
+	pluginDir := t.TempDir()
+	writePluginManifest(t, pluginDir, "custom.yaml", `version: 1
+name: CUSTOM
+description: Failing external updater
+check: exit 0
+update: |
+  echo "custom update failed" >&2
+  exit 7
+`)
+	res := runCLI(t, runConfig{
+		args:  []string{"--plugin-dir", pluginDir, "--only", "custom", "--plain"},
+		tools: versionTools(),
+	})
+	requireExit(t, res, 1)
+	requireContains(t, plain(res.output), "custom update failed", "✗ CUSTOM", "exit 7", "1 failed")
+}
+
+func TestExternalPluginSequentialOrderBeforeParallel(t *testing.T) {
+	pluginDir := t.TempDir()
+	writePluginManifest(t, pluginDir, "later.yaml", `version: 1
+name: LATER
+description: Later sequential updater
+check: exit 0
+execution:
+  order: 20
+update: echo later >> order.log
+`)
+	writePluginManifest(t, pluginDir, "earlier.yaml", `version: 1
+name: EARLIER
+description: Earlier sequential updater
+check: exit 0
+execution:
+  order: 10
+update: echo earlier >> order.log
+`)
+	writePluginManifest(t, pluginDir, "parallel.yaml", `version: 1
+name: PARALLEL
+description: Parallel updater after sequential updaters
+check: exit 0
+execution:
+  mode: parallel
+  order: 30
+update: |
+  test "$(sed -n 1p order.log)" = "earlier" || exit 9
+  test "$(sed -n 2p order.log)" = "later" || exit 9
+  test "$(wc -l < order.log)" -eq 2 || exit 9
+  echo "parallel ran after sequential"
+`)
+	res := runCLI(t, runConfig{
+		args:   []string{"--plugin-dir", pluginDir, "--only", "earlier,later,parallel", "--jobs", "2", "--plain"},
+		tools:  versionTools(),
+		nonTTY: true,
+	})
+	requireExit(t, res, 0)
+	requireContains(t, plain(res.output), "parallel ran after sequential", "succeeded")
+	data, err := os.ReadFile(filepath.Join(pluginDir, "order.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data); got != "earlier\nlater\n" {
+		t.Fatalf("sequential order = %q, want earlier/later", got)
+	}
+}
+
+func TestExternalPluginSequentialFailureDoesNotBlockParallel(t *testing.T) {
+	pluginDir := t.TempDir()
+	writePluginManifest(t, pluginDir, "failing.yaml", `version: 1
+name: FAILING
+description: Failing sequential updater
+check: exit 0
+execution:
+  order: 10
+update: |
+  echo "sequential boom"
+  touch seq.failed
+  exit 9
+`)
+	writePluginManifest(t, pluginDir, "parallel.yaml", `version: 1
+name: AFTER
+description: Parallel updater after failed sequential updater
+check: exit 0
+execution:
+  mode: parallel
+  order: 20
+update: |
+  test -f seq.failed || exit 8
+  echo "parallel ran after failure"
+`)
+	res := runCLI(t, runConfig{
+		args:   []string{"--plugin-dir", pluginDir, "--only", "failing,parallel", "--jobs", "2", "--plain"},
+		tools:  versionTools(),
+		nonTTY: true,
+	})
+	requireExit(t, res, 1)
+	text := plain(res.output)
+	requireContains(t, text, "sequential boom", "parallel ran after failure", "✗ FAILING", "1 failed")
+	if _, err := os.Stat(filepath.Join(pluginDir, "seq.failed")); err != nil {
+		t.Fatalf("sequential failure marker missing: %v", err)
+	}
+}
+
+func TestExternalPluginFilteringSkipsChecks(t *testing.T) {
+	pluginDir := t.TempDir()
+	writePluginManifest(t, pluginDir, "chosen.yaml", `version: 1
+name: CHOSEN
+description: Selected updater
+check: exit 0
+update: echo chosen-ran
+`)
+	writePluginManifest(t, pluginDir, "unselected.yaml", `version: 1
+name: UNSELECTED
+description: Filtered-out updater
+check: |
+  touch check-ran
+  exit 0
+update: touch update-ran
+`)
+	res := runCLI(t, runConfig{
+		args:   []string{"--plugin-dir", pluginDir, "--only", "chosen", "--plain"},
+		tools:  versionTools(),
+		nonTTY: true,
+	})
+	requireExit(t, res, 0)
+	requireContains(t, plain(res.output), "chosen-ran", "CHOSEN")
+	for _, name := range []string{"check-ran", "update-ran"} {
+		if _, err := os.Stat(filepath.Join(pluginDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("filtered-out plugin ran %s: stat error=%v", name, err)
+		}
+	}
 }
