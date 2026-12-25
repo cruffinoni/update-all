@@ -33,9 +33,11 @@ const (
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-// JobSpec identifies one job shown in the dashboard.
+// JobSpec identifies one job shown in the dashboard. Label is the internal
+// slug used by runner events; Name is displayed.
 type JobSpec struct {
 	Label       string
+	Name        string
 	Description string
 }
 
@@ -224,7 +226,11 @@ func New(specs []JobSpec, options Options) *Dashboard {
 		startedAt:  options.Now(),
 	}
 	for _, spec := range specs {
-		j := &job{label: spec.Label, description: spec.Description, state: stateQueued}
+		name := spec.Name
+		if name == "" {
+			name = spec.Label
+		}
+		j := &job{label: name, description: spec.Description, state: stateQueued}
 		d.jobs = append(d.jobs, j)
 		d.index[spec.Label] = j
 	}

@@ -32,11 +32,11 @@ type exitError struct{ code int }
 
 func (e *exitError) Error() string { return fmt.Sprintf("exit %d", e.code) }
 
-// labels parses a comma-separated list into uppercase labels.
+// labels parses a comma-separated list into lowercase slug labels.
 func labels(s string) map[string]bool {
 	out := map[string]bool{}
 	for _, label := range strings.Split(s, ",") {
-		label = strings.ToUpper(strings.TrimSpace(label))
+		label = strings.ToLower(strings.TrimSpace(label))
 		if label != "" {
 			out[label] = true
 		}
@@ -53,10 +53,11 @@ func filter(all []updater.Updater, options config.Options) []updater.Updater {
 		if u.RequiresOS && !options.OS {
 			continue
 		}
-		if len(only) > 0 && !only[u.Label] {
+		slug := strings.ToLower(u.Label)
+		if len(only) > 0 && !only[slug] {
 			continue
 		}
-		if skip[u.Label] {
+		if skip[slug] {
 			continue
 		}
 		out = append(out, u)
@@ -152,6 +153,25 @@ func runSelfUpdate(ctx context.Context, version string, plain bool) error {
 	return nil
 }
 
+// newOSUpdater builds the built-in OS update pass from platform commands.
+func newOSUpdater(commands []string) updater.Updater {
+	steps := make([]updater.Step, 0, len(commands))
+	for _, command := range commands {
+		steps = append(steps, updater.Step{Run: command, Prompt: updater.PromptSudo})
+	}
+	return updater.Updater{
+		Label:       "OS",
+		Name:        "OS",
+		Description: "system updates",
+		Steps:       steps,
+		Check:       func(context.Context) error { return nil },
+		Sequential:  true,
+		NeedsSudo:   true,
+		ErrorLines:  20,
+		Shell:       updater.ShellLogin,
+	}
+}
+
 // run executes the selected updaters and prints the failure, summary, and
 // version reports.
 func run(ctx context.Context, options config.Options, version string) error {
@@ -160,6 +180,10 @@ func run(ctx context.Context, options config.Options, version string) error {
 	color := ui.Enabled(ui.ParseColor(options.Color), os.Stdout)
 	// Clean up askpass sessions left behind by a killed run.
 	runner.SweepAskpass(24 * time.Hour)
+	all, err := updater.Load(options.PluginDir)
+	if err != nil {
+		return err
+	}
 
 	if err := runSelfUpdate(ctx, version, options.Plain); err != nil {
 		return err
@@ -178,7 +202,6 @@ func run(ctx context.Context, options config.Options, version string) error {
 			workers = 4
 		}
 	}
-	all := updater.All()
 	selected := filter(all, options)
 	status := preflight.NewReporter(os.Stderr, !options.Plain && ui.Interactive(os.Stderr), ui.Enabled(ui.ParseColor(options.Color), os.Stderr))
 	available := preflight.Select(ctx, selected, status)
@@ -190,7 +213,7 @@ func run(ctx context.Context, options config.Options, version string) error {
 		} else {
 			parallel = append(parallel, u)
 		}
-		if u.NeedsSudo {
+		if u.UsesSudo() {
 			needsSudo = true
 		}
 	}
@@ -206,7 +229,7 @@ func run(ctx context.Context, options config.Options, version string) error {
 		}
 		commands, supported := runner.OSCommands()
 		if supported && updater.AvailableContext(ctx, key) {
-			u := updater.Updater{Label: "OS", Description: "system updates", Commands: commands, Check: func(context.Context) error { return nil }, Sequential: true, NeedsSudo: true, ErrorLines: 20}
+			u := newOSUpdater(commands)
 			osUpdater = &u
 			needsSudo = true
 		}
@@ -216,13 +239,13 @@ func run(ctx context.Context, options config.Options, version string) error {
 	if !options.Plain && dashboard.Supported() {
 		specs := make([]dashboard.JobSpec, 0, len(sequential)+len(parallel)+1)
 		for _, u := range sequential {
-			specs = append(specs, dashboard.JobSpec{Label: u.Label, Description: u.Description})
+			specs = append(specs, dashboard.JobSpec{Label: u.Label, Name: u.DisplayName(), Description: u.Description})
 		}
 		for _, u := range parallel {
-			specs = append(specs, dashboard.JobSpec{Label: u.Label, Description: u.Description})
+			specs = append(specs, dashboard.JobSpec{Label: u.Label, Name: u.DisplayName(), Description: u.Description})
 		}
 		if osUpdater != nil {
-			specs = append(specs, dashboard.JobSpec{Label: osUpdater.Label, Description: osUpdater.Description})
+			specs = append(specs, dashboard.JobSpec{Label: osUpdater.Label, Name: osUpdater.DisplayName(), Description: osUpdater.Description})
 		}
 		dash = dashboard.New(specs, dashboard.Options{Out: os.Stdout, Color: color, Workers: workers, OS: options.OS, Sudo: needsSudo})
 		dash.Start()
@@ -370,11 +393,12 @@ func NewRoot(version string) *cobra.Command {
 	root.Flags().Bool("os", false, "Include OS system updates (sudo may be required depending on the packages updated)")
 	root.Flags().BoolVar(&noOS, "no-os", false, "Do not include OS system updates")
 	root.Flags().Int("jobs", 0, "Maximum number of parallel workers")
-	root.Flags().String("only", "", "Run only these comma-separated updater labels")
-	root.Flags().String("skip", "", "Skip these comma-separated updater labels")
+	root.Flags().String("only", "", "Run only these comma-separated updater slugs")
+	root.Flags().String("skip", "", "Skip these comma-separated updater slugs")
 	root.Flags().Bool("plain", false, "Disable the inline progress dashboard")
 	root.Flags().String("color", "auto", "Colorize output: auto, always, or never")
 	root.Flags().String("log-file", "", "Write every tool's complete output to this file")
+	root.Flags().String("plugin-dir", "", "Load external updater manifests from this directory")
 	root.Flags().BoolVar(&uninstallAgent, "uninstall-agent", false, "Remove a previously installed scheduler")
 	v = config.NewViper(root)
 	root.AddCommand(newUpdateCommand(version))

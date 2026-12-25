@@ -1,0 +1,13 @@
+version: 1
+name: HERMES
+description: Hermes Agent CLI
+check: |
+  command -v hermes >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 150
+  shell: login
+  continue_on_error: true
+  error_lines: 15
+update:
+  - run: hermes update

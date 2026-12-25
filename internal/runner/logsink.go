@@ -29,20 +29,21 @@ func NewLogSink(path string, inner Sink) (*LogSink, error) {
 func (l *LogSink) Observe(event Event) {
 	l.mu.Lock()
 	if l.file != nil {
+		label := displayName(event.Name, event.Label)
 		switch event.Kind {
 		case EventStart:
-			fmt.Fprintf(l.file, "[%s] === start\n", event.Label)
+			fmt.Fprintf(l.file, "[%s] === start\n", label)
 		case EventCommand:
-			fmt.Fprintf(l.file, "[%s] $ %s\n", event.Label, event.Text)
+			fmt.Fprintf(l.file, "[%s] $ %s\n", label, event.Text)
 		case EventLine:
-			fmt.Fprintf(l.file, "[%s] %s\n", event.Label, event.Text)
+			fmt.Fprintf(l.file, "[%s] %s\n", label, event.Text)
 		case EventDone:
 			if event.Result != nil {
 				state := "done"
 				if event.Result.Cancelled {
 					state = "cancelled"
 				}
-				fmt.Fprintf(l.file, "[%s] === %s exit=%d\n", event.Label, state, event.Result.ExitCode)
+				fmt.Fprintf(l.file, "[%s] === %s exit=%d\n", label, state, event.Result.ExitCode)
 			}
 		}
 	}

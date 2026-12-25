@@ -1,0 +1,13 @@
+version: 1
+name: CLAUDE
+description: Claude CLI
+check: |
+  command -v claude >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 160
+  shell: login
+  continue_on_error: true
+  error_lines: 10
+update:
+  - run: claude update

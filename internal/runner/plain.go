@@ -42,7 +42,7 @@ func (p *PlainSink) Observe(event Event) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.parallel[event.Label] {
-		line = fmt.Sprintf("[%s] %s", event.Label, line)
+		line = fmt.Sprintf("[%s] %s", displayName(event.Name, event.Label), line)
 	}
 	fmt.Fprintln(p.out, line)
 }
