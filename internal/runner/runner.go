@@ -32,6 +32,7 @@ import (
 // Result records the outcome and captured output of one updater run.
 type Result struct {
 	Label       string
+	Name        string
 	ExitCode    int
 	Output      string
 	Duration    time.Duration
@@ -102,18 +103,19 @@ func (r Result) Note() string {
 	if strings.TrimSpace(output) == "" {
 		return "—"
 	}
-	if r.Label == "BREW" {
+	if r.Label == "BREW" || r.Label == "brew" {
 		return brewNote(output)
 	}
-	patterns := map[string]*regexp.Regexp{"APT": regexp.MustCompile(`(\d+) upgraded`), "NPM": regexp.MustCompile(`changed (\d+) packages?`), "PNPM": regexp.MustCompile(`(\d+) packages? updated`)}
-	if re := patterns[r.Label]; re != nil {
+	patterns := map[string]*regexp.Regexp{"apt": regexp.MustCompile(`(\d+) upgraded`), "npm": regexp.MustCompile(`changed (\d+) packages?`), "pnpm": regexp.MustCompile(`(\d+) packages? updated`)}
+	slug := strings.ToLower(r.Label)
+	if re := patterns[slug]; re != nil {
 		if matches := re.FindAllStringSubmatch(output, -1); len(matches) > 0 {
-			if r.Label == "NPM" {
+			if slug == "npm" {
 				return matches[0][1] + " packages changed"
 			}
 			return matches[0][1] + " upgraded"
 		}
-		if r.Label == "APT" {
+		if slug == "apt" {
 			return "no upgrades"
 		}
 		return "no changes"
@@ -157,6 +159,7 @@ const (
 type Event struct {
 	Kind   EventKind
 	Label  string
+	Name   string
 	Text   string
 	PID    int
 	Result *Result
@@ -412,11 +415,44 @@ func lastLines(s string, n int) string {
 }
 
 // emitLine forwards one sanitized output line to sink.
-func emitLine(sink Sink, label, text string) {
+func emitLine(sink Sink, label, name, text string) {
 	if sink == nil {
 		return
 	}
-	sink.Observe(Event{Kind: EventLine, Label: label, Text: text})
+	sink.Observe(Event{Kind: EventLine, Label: label, Name: name, Text: text})
+}
+
+// displayName returns name when set, otherwise label.
+func displayName(name, label string) string {
+	if name != "" {
+		return name
+	}
+	return label
+}
+
+// shellArgs returns the Bash invocation for a manifest step. Interactive
+// commands disable echo before running the script.
+func shellArgs(mode updater.ShellMode, script string, interactive bool) []string {
+	flag := "-c"
+	if mode == updater.ShellLogin {
+		flag = "-lc"
+	}
+	if interactive {
+		script = "stty -echo 2>/dev/null; " + script
+	}
+	return []string{flag, script}
+}
+
+// stepPrompt resolves the prompt mode for a step, honoring the updater-wide
+// sudo requirement for callers that do not set a per-step prompt.
+func stepPrompt(u updater.Updater, step updater.Step) updater.PromptMode {
+	if step.Prompt != updater.PromptDefault {
+		return step.Prompt
+	}
+	if u.NeedsSudo {
+		return updater.PromptSudo
+	}
+	return updater.PromptDefault
 }
 
 // cancelProcessGroup asks the command group to stop, escalating to SIGKILL
@@ -433,25 +469,6 @@ func cancelProcessGroup(pid int, done <-chan struct{}) {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	case <-done:
 	}
-}
-
-// withEnv returns the process environment with overrides applied, replacing
-// existing keys so an updater's values win over the inherited ones.
-func withEnv(overrides []string) []string {
-	keys := make(map[string]bool, len(overrides))
-	for _, entry := range overrides {
-		if key, _, found := strings.Cut(entry, "="); found {
-			keys[key] = true
-		}
-	}
-	env := make([]string, 0, len(os.Environ())+len(overrides))
-	for _, entry := range os.Environ() {
-		if key, _, found := strings.Cut(entry, "="); found && keys[key] {
-			continue
-		}
-		env = append(env, entry)
-	}
-	return append(env, overrides...)
 }
 
 // sudoAskpassHint explains how to finish a Homebrew command whose sudo prompt
@@ -486,26 +503,44 @@ type commandRun struct {
 	hooks  askpassHooks
 }
 
-// runCommand executes one shell command, streaming output through run.sink and
-// answering sudo or confirmation prompts when the updater requires it.
-func runCommand(ctx context.Context, cmdline string, u updater.Updater, run commandRun) (string, int, bool) {
+// stepApplies reports whether step matches the current operating system.
+func stepApplies(step updater.Step) bool {
+	if len(step.Platforms) == 0 {
+		return true
+	}
+	for _, platform := range step.Platforms {
+		if platform == runtime.GOOS {
+			return true
+		}
+	}
+	return false
+}
+
+// runCommand executes one manifest step, streaming output through run.sink and
+// answering sudo or confirmation prompts according to the step's prompt mode.
+func runCommand(ctx context.Context, step updater.Step, u updater.Updater, run commandRun) (string, int, bool) {
 	if err := ctx.Err(); err != nil {
 		return "", 130, true
 	}
 	var output strings.Builder
 	code := 0
+	cmdline := step.Run
 	// Homebrew asks sudo for cask removals on its own. Those commands run in a
 	// session without a controlling terminal, so a password can only arrive
 	// through the askpass helper and a hidden prompt can never stall the run.
-	askpassMode := u.SudoAskpass != nil && u.SudoAskpass(cmdline)
-	interactive := (u.NeedsSudo || u.AutoAnswer) && !askpassMode
-	command := exec.Command("bash", "-lc", cmdline)
+	prompt := stepPrompt(u, step)
+	askpassMode := prompt == updater.PromptAskpass
+	autoAnswer := prompt == updater.PromptAuto
+	needsSudo := prompt == updater.PromptSudo
+	interactive := (needsSudo || autoAnswer) && !askpassMode
+	command := exec.Command("bash", shellArgs(u.Shell, cmdline, interactive)...)
+	if u.Dir != "" {
+		command.Dir = u.Dir
+	}
 	switch {
-	case interactive:
-		command = exec.Command("bash", "-lc", "stty -echo 2>/dev/null; "+cmdline)
 	case askpassMode:
 		command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	default:
+	case !interactive:
 		command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
 	overrides := append([]string(nil), u.Env...)
@@ -533,7 +568,7 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, run comm
 		overrides = append(overrides, "SUDO_ASKPASS="+session.AskpassPath())
 	}
 	if len(overrides) > 0 {
-		command.Env = withEnv(overrides)
+		command.Env = updater.WithEnv(overrides)
 	}
 	var (
 		master *os.File
@@ -556,8 +591,9 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, run comm
 			return err.Error(), 1, false
 		}
 	}
+	name := u.DisplayName()
 	if run.sink != nil {
-		run.sink.Observe(Event{Kind: EventProcess, Label: u.Label, PID: command.Process.Pid})
+		run.sink.Observe(Event{Kind: EventProcess, Label: u.Label, Name: name, PID: command.Process.Pid})
 	}
 	// The askpass server must stop before runCommand returns, so an in-flight
 	// prompt is cancelled with the command instead of outliving it.
@@ -607,16 +643,16 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, run comm
 					// Some tools print the prompt with a trailing newline and
 					// then wait on a single keystroke (Homebrew 6 does), so a
 					// completed line can be the point where input is awaited.
-					if u.AutoAnswer && !answered && looksLikePrompt(clean) {
-						emitLine(run.sink, u.Label, redact(clean+" [auto-answered: y]", run.broker))
+					if autoAnswer && !answered && looksLikePrompt(clean) {
+						emitLine(run.sink, u.Label, name, redact(clean+" [auto-answered: y]", run.broker))
 						_, _ = io.WriteString(master, "y\n")
 						answered = true
 						continue
 					}
-					emitLine(run.sink, u.Label, redact(line, run.broker))
+					emitLine(run.sink, u.Label, name, redact(line, run.broker))
 				}
 				tail := ansiRE.ReplaceAllString(pending, "")
-				if u.NeedsSudo && sudoPromptRE.MatchString(tail) && !answered {
+				if needsSudo && sudoPromptRE.MatchString(tail) && !answered {
 					reprompt := rejectedRE.MatchString(all.String())
 					context := lastLines(all.String(), 2)
 					password, pwErr := run.broker.get(ctx, context, reprompt)
@@ -627,8 +663,8 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, run comm
 					}
 					_, _ = io.WriteString(master, password+"\n")
 					answered = true
-				} else if u.AutoAnswer && looksLikePrompt(tail) && !answered {
-					emitLine(run.sink, u.Label, redact(strings.TrimSpace(tail)+" [auto-answered: y]", run.broker))
+				} else if autoAnswer && looksLikePrompt(tail) && !answered {
+					emitLine(run.sink, u.Label, name, redact(strings.TrimSpace(tail)+" [auto-answered: y]", run.broker))
 					_, _ = io.WriteString(master, "y\n")
 					answered = true
 				}
@@ -647,7 +683,7 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, run comm
 		}
 		output.WriteString(redact(all.String(), run.broker))
 		if pending != "" && strings.TrimSpace(pending) != "" {
-			emitLine(run.sink, u.Label, redact(strings.TrimRight(pending, "\r"), run.broker))
+			emitLine(run.sink, u.Label, name, redact(strings.TrimRight(pending, "\r"), run.broker))
 		}
 	} else {
 		var all strings.Builder
@@ -656,7 +692,7 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, run comm
 		for scanner.Scan() {
 			line := scanner.Text()
 			all.WriteString(line + "\n")
-			emitLine(run.sink, u.Label, redact(line, run.broker))
+			emitLine(run.sink, u.Label, name, redact(line, run.broker))
 		}
 		waitErr := command.Wait()
 		if waitErr != nil {
@@ -673,7 +709,7 @@ func runCommand(ctx context.Context, cmdline string, u updater.Updater, run comm
 	if askpassMode && code != 0 && ctx.Err() == nil {
 		for _, line := range sudoAskpassHint(output.String(), session) {
 			output.WriteString(line + "\n")
-			emitLine(run.sink, u.Label, line)
+			emitLine(run.sink, u.Label, name, line)
 		}
 	}
 	if ctx.Err() != nil {
@@ -689,33 +725,40 @@ func executeContext(ctx context.Context, u updater.Updater, broker *Broker, sink
 	cancelled := false
 	var failure *CommandFailure
 	var full strings.Builder
+	name := u.DisplayName()
 	if sink != nil {
-		sink.Observe(Event{Kind: EventStart, Label: u.Label})
+		sink.Observe(Event{Kind: EventStart, Label: u.Label, Name: name})
 	}
-	for _, cmd := range u.Commands {
+	for _, step := range u.Steps {
+		if !stepApplies(step) {
+			continue
+		}
 		if ctx.Err() != nil {
 			cancelled = true
 			code = 130
 			break
 		}
 		if sink != nil {
-			sink.Observe(Event{Kind: EventCommand, Label: u.Label, Text: cmd})
+			sink.Observe(Event{Kind: EventCommand, Label: u.Label, Name: name, Text: step.Run})
 		}
-		out, result, wasCancelled := runCommand(ctx, cmd, u, commandRun{broker: broker, sink: sink, hooks: hooks.resolved()})
+		out, result, wasCancelled := runCommand(ctx, step, u, commandRun{broker: broker, sink: sink, hooks: hooks.resolved()})
 		full.WriteString(out)
 		if code == 0 && result != 0 {
 			code = result
-			failure = &CommandFailure{Command: cmd, ExitCode: result, Output: out}
+			failure = &CommandFailure{Command: step.Run, ExitCode: result, Output: out}
 		}
 		if wasCancelled {
 			cancelled = true
 			code = 130
 			break
 		}
+		if code != 0 && u.StopOnError {
+			break
+		}
 	}
-	res := Result{Label: u.Label, ExitCode: code, Output: full.String(), Duration: time.Since(start), Succeeded: code == 0 && !cancelled, Description: u.Description, ErrorLines: u.ErrorLines, Cancelled: cancelled, Failure: failure}
+	res := Result{Label: u.Label, Name: name, ExitCode: code, Output: full.String(), Duration: time.Since(start), Succeeded: code == 0 && !cancelled, Description: u.Description, ErrorLines: u.ErrorLines, Cancelled: cancelled, Failure: failure}
 	if sink != nil {
-		sink.Observe(Event{Kind: EventDone, Label: u.Label, Result: &res})
+		sink.Observe(Event{Kind: EventDone, Label: u.Label, Name: name, Result: &res})
 	}
 	return res
 }
@@ -843,7 +886,13 @@ func RunParallel(updaters []updater.Updater, jobs int, broker *Broker) []Result 
 // VerifySudoContext confirms that the broker can authenticate sudo before any
 // updater starts.
 func VerifySudoContext(ctx context.Context, broker *Broker, sink Sink) error {
-	u := updater.Updater{Label: "SUDO", NeedsSudo: true, Commands: []string{"sudo -k -v"}}
+	u := updater.Updater{
+		Label:     "SUDO",
+		Name:      "SUDO",
+		NeedsSudo: true,
+		Steps:     []updater.Step{{Run: "sudo -k -v", Prompt: updater.PromptSudo}},
+		Shell:     updater.ShellLogin,
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -947,7 +996,7 @@ func PrintFailures(w io.Writer, results []Result, color bool) {
 		if result.Failure != nil && !result.Cancelled {
 			detail += " · " + clipCommand(result.Failure.Command)
 		}
-		header := fmt.Sprintf("%s %s — %s", icon, result.Label, detail)
+		header := fmt.Sprintf("%s %s — %s", icon, displayName(result.Name, result.Label), detail)
 		fmt.Fprintf(w, "\n%s\n", ui.Paint(color, code, header))
 		output := result.Output
 		if result.Failure != nil && result.Failure.Output != "" {
@@ -978,7 +1027,7 @@ func PrintSummary(w io.Writer, results []Result, elapsed time.Duration, color bo
 		case !result.Succeeded:
 			icon, code = "✗", ui.Red
 		}
-		fmt.Fprintf(w, "%s   %-10s %9s  %s\n", ui.Paint(color, code, icon), result.Label, fmtDuration(result.Duration), result.Note())
+		fmt.Fprintf(w, "%s   %-10s %9s  %s\n", ui.Paint(color, code, icon), displayName(result.Name, result.Label), fmtDuration(result.Duration), result.Note())
 	}
 	ok, failed, cancelled := tally(results)
 	icon, code := "✓", ui.Green

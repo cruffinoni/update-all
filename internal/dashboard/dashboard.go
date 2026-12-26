@@ -33,9 +33,11 @@ const (
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-// JobSpec identifies one job shown in the dashboard.
+// JobSpec identifies one job shown in the dashboard. Label is the internal
+// slug used by runner events; Name is displayed.
 type JobSpec struct {
 	Label       string
+	Name        string
 	Description string
 }
 
@@ -188,6 +190,23 @@ func sanitizeLine(s string) string {
 	return strings.TrimRight(s, " ")
 }
 
+// sanitizeCommand collapses multiline Bash scripts into one display line and
+// removes terminal control sequences so commands cannot break frame layout.
+func sanitizeCommand(s string) string {
+	s = ansi.Strip(s)
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			return ' '
+		case r < 0x20 || r == 0x7f:
+			return -1
+		default:
+			return r
+		}
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
 // appendTail adds a sanitized line to a bounded rolling buffer.
 func appendTail(tail []string, line string) []string {
 	line = sanitizeLine(line)
@@ -224,7 +243,11 @@ func New(specs []JobSpec, options Options) *Dashboard {
 		startedAt:  options.Now(),
 	}
 	for _, spec := range specs {
-		j := &job{label: spec.Label, description: spec.Description, state: stateQueued}
+		name := spec.Name
+		if name == "" {
+			name = spec.Label
+		}
+		j := &job{label: name, description: spec.Description, state: stateQueued}
 		d.jobs = append(d.jobs, j)
 		d.index[spec.Label] = j
 	}
@@ -393,7 +416,7 @@ func (d *Dashboard) jobLineLocked(j *job, width int, now time.Time) string {
 	if meta != "" {
 		commandWidth = avail - ansi.StringWidth(meta) - 2
 	}
-	line := left + elideCommand(d.statusText(j), commandWidth)
+	line := left + elideCommand(sanitizeCommand(d.statusText(j)), commandWidth)
 	if meta == "" {
 		return truncate(line, width)
 	}

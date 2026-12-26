@@ -1,0 +1,15 @@
+version: 1
+name: MAS
+description: Mac App Store
+check: |
+  [ "$(uname -s)" = "Darwin" ] || exit 1
+  command -v mas >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 50
+  shell: login
+  continue_on_error: true
+  error_lines: 10
+update:
+  - run: mas upgrade
+    platforms: [darwin]

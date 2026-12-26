@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,7 +29,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestExecuteCapturesCommandOutputAndExitCode(t *testing.T) {
-	u := updater.Updater{Label: "TEST", Description: "fixture", Commands: []string{"printf 'hello\\n'"}, Check: func(context.Context) error { return nil }, ErrorLines: 3}
+	u := updater.Updater{Label: "TEST", Description: "fixture", Steps: []updater.Step{{Run: "printf 'hello\\n'"}}, Check: func(context.Context) error { return nil }, ErrorLines: 3}
 	var lines []string
 	got := Execute(u, &Broker{}, func(line string) { lines = append(lines, line) })
 	if !got.Succeeded || got.ExitCode != 0 {
@@ -40,15 +41,140 @@ func TestExecuteCapturesCommandOutputAndExitCode(t *testing.T) {
 }
 
 func TestExecuteKeepsFirstNonzeroStatus(t *testing.T) {
-	u := updater.Updater{Label: "TEST", Commands: []string{"exit 4", "exit 9"}, Check: func(context.Context) error { return nil }}
+	u := updater.Updater{Label: "TEST", Steps: []updater.Step{{Run: "exit 4"}, {Run: "exit 9"}, {Run: "printf 'continued\\n'"}}, Check: func(context.Context) error { return nil }}
 	got := Execute(u, &Broker{}, func(string) {})
 	if got.ExitCode != 4 {
 		t.Fatalf("exit code = %d, want first failure 4", got.ExitCode)
 	}
+	if !strings.Contains(got.Output, "continued") {
+		t.Fatalf("later step did not run after default continuation: %q", got.Output)
+	}
+}
+
+func TestExecuteAllPlatformStepsFilteredSucceeds(t *testing.T) {
+	u := updater.Updater{
+		Label: "FILTERED",
+		Steps: []updater.Step{{Run: "printf 'must not run\\n'; exit 5", Platforms: []string{"plan9"}}},
+		Check: func(context.Context) error { return nil },
+	}
+	got := Execute(u, &Broker{}, func(string) {})
+	if !got.Succeeded || got.Output != "" {
+		t.Fatalf("all-filtered result = %+v, want empty success", got)
+	}
+}
+
+func TestRunSequentialContextKeepsOrderAndContinuesAfterFailure(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "order.log")
+	updaterWithLog := func(label, step string) updater.Updater {
+		return updater.Updater{
+			Label: label,
+			Steps: []updater.Step{{Run: step}},
+			Check: func(context.Context) error { return nil },
+		}
+	}
+	results := RunSequentialContext(t.Context(), []updater.Updater{
+		updaterWithLog("ONE", "printf 'one\\n' >> '"+logPath+"'"),
+		updaterWithLog("TWO", "printf 'two\\n' >> '"+logPath+"'; exit 3"),
+		updaterWithLog("THREE", "printf 'three\\n' >> '"+logPath+"'"),
+	}, &Broker{}, nil)
+	if len(results) != 3 {
+		t.Fatalf("results = %d, want 3", len(results))
+	}
+	wantCodes := []int{0, 3, 0}
+	for index, want := range wantCodes {
+		if results[index].ExitCode != want {
+			t.Fatalf("result[%d] exit = %d, want %d", index, results[index].ExitCode, want)
+		}
+	}
+	if results[1].Succeeded {
+		t.Fatal("failed sequential updater reported success")
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data); got != "one\ntwo\nthree\n" {
+		t.Fatalf("sequential order = %q, want one/two/three", got)
+	}
+}
+
+func TestExecuteSkipsNonMatchingPlatformSteps(t *testing.T) {
+	u := updater.Updater{
+		Label: "PLATFORM",
+		Steps: []updater.Step{
+			{Run: `printf 'other\n'`, Platforms: []string{"plan9"}},
+			{Run: `printf 'current\n'`, Platforms: []string{runtime.GOOS}},
+		},
+		Check: func(context.Context) error { return nil },
+	}
+	got := Execute(u, &Broker{}, func(string) {})
+	if !got.Succeeded {
+		t.Fatalf("result = %+v", got)
+	}
+	if strings.Contains(got.Output, "other") || !strings.Contains(got.Output, "current") {
+		t.Fatalf("platform filter output = %q", got.Output)
+	}
+}
+
+func TestExecuteStopOnErrorSkipsLaterSteps(t *testing.T) {
+	u := updater.Updater{
+		Label:       "STOP",
+		StopOnError: true,
+		Steps: []updater.Step{
+			{Run: "printf 'first\\n'; exit 5"},
+			{Run: "printf 'later\\n'"},
+		},
+		Check: func(context.Context) error { return nil },
+	}
+	got := Execute(u, &Broker{}, func(string) {})
+	if got.ExitCode != 5 {
+		t.Fatalf("exit code = %d, want 5", got.ExitCode)
+	}
+	if got.Failure == nil || got.Failure.Command != "printf 'first\\n'; exit 5" {
+		t.Fatalf("failure = %+v", got.Failure)
+	}
+	if strings.Contains(got.Output, "later") {
+		t.Fatalf("step after failure ran: %q", got.Output)
+	}
+}
+
+func TestStepPromptResolution(t *testing.T) {
+	u := updater.Updater{Label: "PROMPT", NeedsSudo: true}
+	if got := stepPrompt(u, updater.Step{}); got != updater.PromptSudo {
+		t.Fatalf("default prompt with NeedsSudo = %v, want PromptSudo", got)
+	}
+	if got := stepPrompt(u, updater.Step{Prompt: updater.PromptAuto}); got != updater.PromptAuto {
+		t.Fatalf("step prompt override = %v, want PromptAuto", got)
+	}
+	if got := stepPrompt(updater.Updater{Label: "PLAIN"}, updater.Step{}); got != updater.PromptDefault {
+		t.Fatalf("default prompt without NeedsSudo = %v, want PromptDefault", got)
+	}
+	if got := stepPrompt(updater.Updater{Label: "PLAIN"}, updater.Step{Prompt: updater.PromptSudo}); got != updater.PromptSudo {
+		t.Fatalf("step PromptSudo override = %v, want PromptSudo", got)
+	}
+}
+
+func TestExecuteShellLoginLoadsProfile(t *testing.T) {
+	home := t.TempDir()
+	profile := "export UPDATE_ALL_LOGIN_MARKER=loaded\n"
+	if err := os.WriteFile(filepath.Join(home, ".bash_profile"), []byte(profile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	u := updater.Updater{
+		Label: "LOGIN",
+		Shell: updater.ShellLogin,
+		Steps: []updater.Step{{Run: `printf 'marker=%s\n' "$UPDATE_ALL_LOGIN_MARKER"`}},
+		Check: func(context.Context) error { return nil },
+	}
+	got := Execute(u, &Broker{}, func(string) {})
+	if !got.Succeeded || !strings.Contains(got.Output, "marker=loaded") {
+		t.Fatalf("login shell did not load profile: %+v", got)
+	}
 }
 
 func TestExecuteAutoAnswersInteractivePrompt(t *testing.T) {
-	u := updater.Updater{Label: "BREW", Commands: []string{`printf 'Proceed? [Y/n]'; read answer; printf 'answer=%s\\n' "$answer"`}, Check: func(context.Context) error { return nil }, AutoAnswer: true}
+	u := updater.Updater{Label: "BREW", Steps: []updater.Step{{Run: `printf 'Proceed? [Y/n]'; read answer; printf 'answer=%s\\n' "$answer"`, Prompt: updater.PromptAuto}}, Check: func(context.Context) error { return nil }}
 	got := Execute(u, &Broker{}, func(string) {})
 	if !got.Succeeded {
 		t.Fatalf("command failed: %+v", got)
@@ -62,7 +188,7 @@ func TestExecuteAutoAnswersInteractivePrompt(t *testing.T) {
 }
 
 func TestExecuteAutoAnswersPromptOnCompletedLine(t *testing.T) {
-	u := updater.Updater{Label: "BREW", Commands: []string{`echo "==> Do you want to proceed with the upgrade? [y/n]"; if IFS= read -rn1 -t 2 answer; then printf 'answer=%s\n' "$answer"; else printf 'no answer\n'; exit 1; fi`}, Check: func(context.Context) error { return nil }, AutoAnswer: true}
+	u := updater.Updater{Label: "BREW", Steps: []updater.Step{{Run: `echo "==> Do you want to proceed with the upgrade? [y/n]"; if IFS= read -rn1 -t 2 answer; then printf 'answer=%s\n' "$answer"; else printf 'no answer\n'; exit 1; fi`, Prompt: updater.PromptAuto}}, Check: func(context.Context) error { return nil }}
 	got := Execute(u, &Broker{}, func(string) {})
 	if !got.Succeeded || !strings.Contains(got.Output, "answer=y") {
 		t.Fatalf("prompt on a completed line was not answered: output=%q exit=%d", got.Output, got.ExitCode)
@@ -71,10 +197,27 @@ func TestExecuteAutoAnswersPromptOnCompletedLine(t *testing.T) {
 
 func TestExecuteAppliesUpdaterEnv(t *testing.T) {
 	t.Setenv("UPDATE_ALL_TEST_ENV", "from-host")
-	u := updater.Updater{Label: "ENV", Commands: []string{`printf 'value=%s\n' "$UPDATE_ALL_TEST_ENV"`}, Env: []string{"UPDATE_ALL_TEST_ENV=from-catalog"}, Check: func(context.Context) error { return nil }}
+	u := updater.Updater{Label: "ENV", Steps: []updater.Step{{Run: `printf 'value=%s\n' "$UPDATE_ALL_TEST_ENV"`}}, Env: []string{"UPDATE_ALL_TEST_ENV=from-catalog"}, Check: func(context.Context) error { return nil }}
 	got := Execute(u, &Broker{}, func(string) {})
 	if !got.Succeeded || !strings.Contains(got.Output, "value=from-catalog") {
 		t.Fatalf("updater env did not override the host env: output=%q exit=%d", got.Output, got.ExitCode)
+	}
+}
+
+func TestExecuteRunsInUpdaterDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "marker.txt"), []byte("plugin-dir-content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	u := updater.Updater{
+		Label: "DIR",
+		Steps: []updater.Step{{Run: "cat marker.txt"}},
+		Dir:   dir,
+		Check: func(context.Context) error { return nil },
+	}
+	got := Execute(u, &Broker{}, func(string) {})
+	if !got.Succeeded || !strings.Contains(got.Output, "plugin-dir-content") {
+		t.Fatalf("step did not run in updater directory: %+v", got)
 	}
 }
 
@@ -94,7 +237,7 @@ func TestExecuteSendsCachedSudoPassword(t *testing.T) {
 			u := updater.Updater{
 				Label:     "SUDO",
 				NeedsSudo: true,
-				Commands:  []string{`printf '%s' "$SUDO_PROMPT_SOURCE"; IFS= read -r pw; printf '\nreceived:%s\n' "$pw"`},
+				Steps:     []updater.Step{{Run: `printf '%s' "$SUDO_PROMPT_SOURCE"; IFS= read -r pw; printf '\nreceived:%s\n' "$pw"`, Prompt: updater.PromptSudo}},
 				Env:       []string{"SUDO_PROMPT_SOURCE=" + tc.prompt},
 				Check:     func(context.Context) error { return nil },
 			}
@@ -116,7 +259,7 @@ func TestExecuteOverridesSudoPrompt(t *testing.T) {
 	u := updater.Updater{
 		Label:     "SUDO",
 		NeedsSudo: true,
-		Commands:  []string{`printf 'prompt=%s\n' "$SUDO_PROMPT"`},
+		Steps:     []updater.Step{{Run: `printf 'prompt=%s\n' "$SUDO_PROMPT"`, Prompt: updater.PromptSudo}},
 		Check:     func(context.Context) error { return nil },
 	}
 	got := Execute(u, &Broker{}, func(string) {})
@@ -246,7 +389,6 @@ func TestVerifySudoWithFakeSudo(t *testing.T) {
 				}
 			}
 			t.Setenv("HOME", home)
-			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 			err := VerifySudo(&Broker{prompt: func(context.Context, string) (string, error) { return "secret", nil }}, func(string) {})
 			if tc.wantErr == "" {
 				if err != nil {
@@ -264,7 +406,7 @@ func TestVerifySudoWithFakeSudo(t *testing.T) {
 func TestExecuteContextPreCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	u := updater.Updater{Label: "TEST", Commands: []string{"printf 'should not run\\n'"}}
+	u := updater.Updater{Label: "TEST", Steps: []updater.Step{{Run: "printf 'should not run\\n'"}}}
 	got := ExecuteContext(ctx, u, &Broker{}, nil)
 	if !got.Cancelled || got.ExitCode != 130 {
 		t.Fatalf("result = %+v, want cancelled exit 130", got)
@@ -283,7 +425,7 @@ func TestExecuteContextCancelsRunningCommand(t *testing.T) {
 			once.Do(func() { close(ready) })
 		}
 	})
-	u := updater.Updater{Label: "SLOW", Commands: []string{"printf 'ready\\n'; sleep 30"}}
+	u := updater.Updater{Label: "SLOW", Steps: []updater.Step{{Run: "printf 'ready\\n'; sleep 30"}}}
 	var result Result
 	var group errgroup.Group
 	group.Go(func() error {
@@ -387,9 +529,9 @@ func TestPrintFailuresShowsFailedCommandOutput(t *testing.T) {
 
 func TestExecuteContextRecordsFirstFailedCommand(t *testing.T) {
 	u := updater.Updater{
-		Label:    "BREW",
-		Commands: []string{"echo first output; exit 3", "echo later noise; exit 0", "echo even later"},
-		Check:    func(context.Context) error { return nil },
+		Label: "BREW",
+		Steps: []updater.Step{{Run: "echo first output; exit 3"}, {Run: "echo later noise; exit 0"}, {Run: "echo even later"}},
+		Check: func(context.Context) error { return nil },
 	}
 	got := ExecuteContext(t.Context(), u, &Broker{}, nil)
 	if got.Failure == nil {
@@ -459,11 +601,14 @@ func executeHooked(u updater.Updater, broker *Broker, emit func(string), hooks a
 }
 
 func askpassUpdater(commands ...string) updater.Updater {
+	steps := make([]updater.Step, 0, len(commands))
+	for _, command := range commands {
+		steps = append(steps, updater.Step{Run: command, Prompt: updater.PromptAskpass})
+	}
 	return updater.Updater{
-		Label:       "BREW",
-		Commands:    commands,
-		Check:       func(context.Context) error { return nil },
-		SudoAskpass: func(string) bool { return true },
+		Label: "BREW",
+		Steps: steps,
+		Check: func(context.Context) error { return nil },
 	}
 }
 

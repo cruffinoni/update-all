@@ -1,0 +1,18 @@
+version: 1
+name: NPM
+description: npm global packages
+check: |
+  export NVM_DIR="$HOME/.nvm"
+  [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
+  command -v npm >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 60
+  shell: login
+  continue_on_error: true
+  error_lines: 20
+update:
+  - run: |
+      export NVM_DIR="$HOME/.nvm"
+      [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
+      npm update -g

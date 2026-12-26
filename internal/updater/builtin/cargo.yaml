@@ -1,0 +1,13 @@
+version: 1
+name: CARGO
+description: Cargo-installed binaries
+check: |
+  command -v cargo-install-update >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 110
+  shell: login
+  continue_on_error: true
+  error_lines: 30
+update:
+  - run: cargo install-update -a

@@ -1,0 +1,21 @@
+version: 1
+name: APT
+description: APT system packages
+check: |
+  command -v apt >/dev/null 2>&1
+execution:
+  mode: sequential
+  order: 20
+  requires_os: true
+  shell: login
+  continue_on_error: true
+  error_lines: 20
+update:
+  - run: sudo apt update
+    prompt: sudo
+  - run: sudo apt full-upgrade -y
+    prompt: sudo
+  - run: sudo apt autoremove -y
+    prompt: sudo
+  - run: sudo apt clean
+    prompt: sudo

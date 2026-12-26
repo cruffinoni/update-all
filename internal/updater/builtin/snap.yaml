@@ -1,0 +1,15 @@
+version: 1
+name: SNAP
+description: Snap packages
+check: |
+  command -v snap >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 30
+  requires_os: true
+  shell: login
+  continue_on_error: true
+  error_lines: 15
+update:
+  - run: sudo snap refresh
+    prompt: sudo

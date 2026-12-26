@@ -51,3 +51,18 @@ func TestPlainFlagOverridesEnvironment(t *testing.T) {
 		t.Fatal("plain = true, want explicit flag false")
 	}
 }
+
+func TestPluginDirFromEnvironmentAndFlag(t *testing.T) {
+	t.Setenv("UPDATE_ALL_PLUGIN_DIR", "/tmp/from-env")
+	cmd := &cobra.Command{}
+	cmd.Flags().String("plugin-dir", "", "")
+	if got := Load(NewViper(cmd)).PluginDir; got != "/tmp/from-env" {
+		t.Fatalf("plugin dir = %q, want environment value", got)
+	}
+	if err := cmd.Flags().Set("plugin-dir", "/tmp/from-flag"); err != nil {
+		t.Fatal(err)
+	}
+	if got := Load(NewViper(cmd)).PluginDir; got != "/tmp/from-flag" {
+		t.Fatalf("plugin dir = %q, want flag value", got)
+	}
+}

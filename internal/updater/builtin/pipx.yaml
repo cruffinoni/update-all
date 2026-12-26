@@ -1,0 +1,13 @@
+version: 1
+name: PIPX
+description: pipx packages
+check: |
+  command -v pipx >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 90
+  shell: login
+  continue_on_error: true
+  error_lines: 25
+update:
+  - run: pipx upgrade-all --include-injected

@@ -1,0 +1,13 @@
+version: 1
+name: MISE
+description: mise toolchain
+check: |
+  command -v mise >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 130
+  shell: login
+  continue_on_error: true
+  error_lines: 10
+update:
+  - run: mise self-update -y && mise upgrade -y

@@ -1,0 +1,18 @@
+version: 1
+name: PNPM
+description: pnpm global packages
+check: |
+  export NVM_DIR="$HOME/.nvm"
+  [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
+  command -v pnpm >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 70
+  shell: login
+  continue_on_error: true
+  error_lines: 10
+update:
+  - run: |
+      export NVM_DIR="$HOME/.nvm"
+      [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh" >/dev/null 2>&1
+      pnpm update -g

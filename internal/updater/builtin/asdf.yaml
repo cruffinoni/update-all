@@ -1,0 +1,13 @@
+version: 1
+name: ASDF
+description: asdf plugins
+check: |
+  command -v asdf >/dev/null 2>&1
+execution:
+  mode: parallel
+  order: 120
+  shell: login
+  continue_on_error: true
+  error_lines: 15
+update:
+  - run: asdf update && asdf plugin-update --all
