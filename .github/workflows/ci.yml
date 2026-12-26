@@ -5,6 +5,11 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      skip_macos:
+        description: Skip the macOS test job
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,6 +50,7 @@ jobs:
         run: go test -tags smoke -count=1 ./internal/smoke
 
   macos-test:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_macos }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6

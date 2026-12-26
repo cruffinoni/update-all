@@ -146,6 +146,10 @@ The smoke suite needs a PTY. It runs on Linux and macOS; the tmux and screen
 cases skip when those tools are absent. Set `SMOKE_REQUIRE_MULTIPLEXERS=1` to
 make their absence a failure (CI does this on Linux).
 
+If macOS runner availability blocks a release, manually dispatch the CI workflow
+for the tagged commit with `skip_macos=true`, let the Linux job pass, then rerun
+the failed release workflow so its CI gate accepts that newer successful run.
+
 When Go files change, also run the repository lint gate if available:
 
 ```bash
