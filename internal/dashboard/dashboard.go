@@ -190,6 +190,23 @@ func sanitizeLine(s string) string {
 	return strings.TrimRight(s, " ")
 }
 
+// sanitizeCommand collapses multiline Bash scripts into one display line and
+// removes terminal control sequences so commands cannot break frame layout.
+func sanitizeCommand(s string) string {
+	s = ansi.Strip(s)
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			return ' '
+		case r < 0x20 || r == 0x7f:
+			return -1
+		default:
+			return r
+		}
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
+}
+
 // appendTail adds a sanitized line to a bounded rolling buffer.
 func appendTail(tail []string, line string) []string {
 	line = sanitizeLine(line)
@@ -399,7 +416,7 @@ func (d *Dashboard) jobLineLocked(j *job, width int, now time.Time) string {
 	if meta != "" {
 		commandWidth = avail - ansi.StringWidth(meta) - 2
 	}
-	line := left + elideCommand(d.statusText(j), commandWidth)
+	line := left + elideCommand(sanitizeCommand(d.statusText(j)), commandWidth)
 	if meta == "" {
 		return truncate(line, width)
 	}

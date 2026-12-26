@@ -77,6 +77,30 @@ func TestFrameSanitizesControlSequences(t *testing.T) {
 	}
 }
 
+func TestFrameSanitizesMultilineCommands(t *testing.T) {
+	now := time.Unix(1000, 0)
+	d := testDashboard([]JobSpec{{Label: "NPM"}}, Options{Workers: 6}, now)
+	d.Observe(runner.Event{Kind: runner.EventStart, Label: "NPM"})
+	d.Observe(runner.Event{Kind: runner.EventCommand, Label: "NPM", Text: "export NVM_DIR=\"$HOME/.nvm\"\n\t[ -s \"$NVM_DIR/nvm.sh\" ] && . \"$NVM_DIR/nvm.sh\" >/dev/null 2>&1\nnpm update -g\n"})
+	d.Observe(runner.Event{Kind: runner.EventLine, Label: "NPM", Text: "changed 2 packages"})
+	frame := d.frame(80, 24, now)
+	if len(frame) != 4 {
+		t.Fatalf("frame line count = %d, want 4:\n%q", len(frame), frame)
+	}
+	joined := strings.Join(frame, "\n")
+	if strings.Contains(joined, "\x1b") || strings.Contains(joined, "\x07") {
+		t.Fatalf("control sequence leaked into frame: %q", joined)
+	}
+	for _, line := range frame {
+		if strings.ContainsAny(line, "\r\n\t") {
+			t.Fatalf("frame line contains layout control characters: %q", line)
+		}
+	}
+	if !strings.Contains(joined, "export NVM_DIR") || !strings.Contains(joined, "npm update -g") {
+		t.Fatalf("multiline command was not preserved on one line:\n%s", joined)
+	}
+}
+
 func TestFrameRespectsNarrowWidth(t *testing.T) {
 	now := time.Unix(1000, 0)
 	d := testDashboard([]JobSpec{{Label: "BREW"}}, Options{Workers: 1}, now)
